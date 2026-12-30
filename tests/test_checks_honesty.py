@@ -41,6 +41,44 @@ def _pay(extra: str) -> dict:
 
 # WC401 ------------------------------------------------------------------------------
 @pytest.mark.parametrize(
+    "metadata",
+    ["down_revision = None", 'down_revision: tuple[str, str] = ("left", "right")'],
+)
+def test_wc401_allows_empty_alembic_hooks(repo, metadata):
+    repo.write({"revisions/merge.py": f"{metadata}\n\ndef upgrade():\n    pass\n\ndef downgrade():\n    pass\n"})
+    # Check both a fresh parse and the cached module facts.
+    assert not findings_for(repo.check(use_cache=True), "WC401")
+    assert not findings_for(repo.check(use_cache=True), "WC401")
+
+
+@pytest.mark.parametrize("metadata", ["", "down_revision: str\n", "from app.pay import down_revision\n"])
+def test_wc401_reports_empty_upgrade_without_revision_assignment(repo, metadata):
+    repo.write({"app/maintenance.py": f"{metadata}\ndef upgrade():\n    pass\n"})
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "upgrade" and f.severity.value == "warning"
+
+
+def test_wc401_reports_other_stubs_in_an_alembic_revision(repo):
+    repo.write(
+        {
+            "migrations/versions/revision.py": """\
+                down_revision = "previous"
+
+                def upgrade():
+                    raise NotImplementedError
+
+                def downgrade():
+                    pass
+
+                def helper():
+                    pass
+                """
+        }
+    )
+    assert {f.symbol for f in findings_for(repo.check(), "WC401")} == {"upgrade", "helper"}
+
+
+@pytest.mark.parametrize(
     "body, severity",
     [
         ("raise NotImplementedError", "error"),

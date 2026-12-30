@@ -281,6 +281,7 @@ class Module:
     is_package: bool = False  # __init__.py
     is_test: bool = False
     is_entry: bool = False  # has `if __name__ == "__main__"`
+    sets_down_revision: bool = False  # a module-level assignment to Alembic's down_revision
     parse_error: str | None = None
     parse_error_line: int = 0
     importable: bool = True  # False for files whose path is not a module name (scripts/build-docs.py)

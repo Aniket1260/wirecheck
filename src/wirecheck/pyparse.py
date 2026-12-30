@@ -1336,6 +1336,13 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
     collector._docstring_markers(tree)
     for stmt in tree.body:
+        match stmt:
+            case ast.Assign(targets=targets):
+                mod.sets_down_revision |= any(
+                    isinstance(target, ast.Name) and target.id == "down_revision" for target in targets
+                )
+            case ast.AnnAssign(target=ast.Name(id="down_revision"), value=value) if value is not None:
+                mod.sets_down_revision = True
         collector.visit(stmt)
     mod.top_bound_lines = dict(collector.module_scope.binds)
     mod.hidden_loads = [
