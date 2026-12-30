@@ -376,6 +376,73 @@ def test_wc201_surplus_positionals_silent(tmp_path, call):
 
 
 # WC202 ------------------------------------------------------------------------------
+_STORE = """\
+from abc import ABC as AbstractBase, abstractmethod as abstract
+
+class Store(AbstractBase):
+    @abstract
+    def load(self): ...
+"""
+_STORE_SAVE = "\n    @abstract\n    def save(self): ...\n"
+
+
+def test_wc202_added_abstract_method_breaks_an_instantiated_subclass(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/store.py": _STORE,
+                "app/file.py": "from app.store import Store\n\nclass FileStore(Store):\n    def load(self): ...\n",
+                "app/main.py": "from app.file import FileStore as OpenStore\n\nstore = OpenStore()\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app/store.py": _STORE + _STORE_SAVE})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert (f.path, f.line, f.symbol) == ("app/file.py", 3, "app.file.FileStore")
+    assert "`Store.save`" in f.message and "app/main.py:3" in f.message
+    assert "app/store.py:8" in f.hint
+
+
+@pytest.mark.parametrize(
+    ("subclass", "call"),
+    [
+        ("class FileStore(Store):\n    def load(self): ...\n", ""),
+        ("class FileStore(Store):\n    def load(self): ...\n    def save(self): ...\n", "FileStore()"),
+        ("class FileStore(Store):\n    @abstract\n    def load(self): ...\n", "FileStore()"),
+        (
+            "class Writer:\n    def save(self): ...\n\nclass FileStore(Writer, Store):\n    def load(self): ...\n",
+            "FileStore()",
+        ),
+        (
+            "from external import External\n\nclass FileStore(External, Store):\n    def load(self): ...\n",
+            "FileStore()",
+        ),
+    ],
+    ids=["uninstantiated", "implemented", "already abstract", "inherited implementation", "unknown base"],
+)
+def test_wc202_added_abstract_method_near_misses(tmp_path, subclass, call):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/store.py": _STORE,
+                "app/file.py": "from abc import abstractmethod as abstract\nfrom app.store import Store\n\n"
+                + subclass
+                + "\n"
+                + call
+                + "\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app/store.py": _STORE + _STORE_SAVE})
+    assert not findings_for(repo.check(), "WC202")
+
+
 def test_wc202_signature_change_breaks_existing_caller(repo):
     changed = dedent(BASE["app/users.py"]).replace(
         "def create_user(email, name=None, *, active=True):", "def create_user(email, tenant, *, active=True):"

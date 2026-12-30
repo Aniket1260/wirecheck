@@ -618,7 +618,7 @@ def _former_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, bool]]:
     return out
 
 
-def _before_property_change(ctx: CheckContext) -> ProjectIndex:
+def _before_index(ctx: CheckContext) -> ProjectIndex:
     """Resolve old receivers against the old classes/imports, reusing the modules already parsed."""
     idx = ctx.index
     before = ProjectIndex(root=idx.root, config=idx.config, source_roots=idx.source_roots)
@@ -643,7 +643,7 @@ def _former_property_reads(ctx: CheckContext) -> Iterator[Finding]:
     names = {fq.rsplit(".", 1)[-1] for fq in changed}
     owners: dict[tuple[str, str], str | None] = {}
     old_owners: dict[tuple[str, str], str | None] = {}
-    before = _before_property_change(ctx)
+    before = _before_index(ctx)
 
     def old_owner(module: Module, typ: str, name: str) -> str | None:
         cls = before.resolve_type(module, typ)
@@ -868,12 +868,160 @@ def _lost_context_manager_uses(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+def _abstract_methods(m: Module, cls: str) -> dict[str, Symbol]:
+    return {
+        sym.name: sym
+        for name in m.classes[cls].methods
+        if (sym := m.symbols.get(f"{cls}.{name}")) is not None
+        and any(
+            _names(m, decorator, target)
+            for decorator in sym.decorators
+            for target in ("abc.abstractmethod", "abc.abstractproperty")
+        )
+    }
+
+
+@dataclass
+class _AbstractContract:
+    has_abc: bool
+    linearization: list[str]
+    required: dict[str, Symbol]
+
+
+def _abstract_contract(
+    idx: ProjectIndex, cls: str, cache: dict[str, _AbstractContract | None]
+) -> _AbstractContract | None:
+    """Find the outstanding abstract methods under a statically known ABC hierarchy."""
+    if cls in cache:
+        return cache[cls]
+    cache[cls] = None  # an inheritance cycle has no usable contract
+    entry = idx.class_info(cls)
+    if entry is None:
+        return None
+    m, info = entry
+    if info.dynamic or "__new__" in info.methods or "__abstractmethods__" in info.class_attrs:
+        return None
+
+    has_abc = False
+    parents: list[str] = []
+    contracts: list[_AbstractContract] = []
+    for written in info.bases:
+        base = written.split("[", 1)[0]
+        if _names(m, base, "abc.ABC"):
+            has_abc = True
+            continue
+        if base == "object" and base not in m.top_bound:
+            continue
+        ref = idx.resolve_dotted(m, base)
+        if ref is None or ref.kind != "class":
+            return None
+        parent = _abstract_contract(idx, ref.fq, cache)
+        if parent is None:
+            return None
+        parents.append(ref.fq)
+        contracts.append(parent)
+        has_abc |= parent.has_abc
+
+    # C3 lookup keeps a base's implementation ahead of its own ancestors, including diamonds.
+    remaining = [parent.linearization.copy() for parent in contracts] + [parents]
+    mro = [cls]
+    while remaining := [row for row in remaining if row]:
+        head = next((row[0] for row in remaining if all(row[0] not in other[1:] for other in remaining)), None)
+        if head is None:
+            return None
+        mro.append(head)
+        for row in remaining:
+            if row[0] == head:
+                row.pop(0)
+
+    required = _abstract_methods(m, info.name) if has_abc else {}
+    inherited = {name for parent in contracts for name in parent.required}
+    for name in inherited - required.keys():
+        for ancestor in mro:
+            owner_mod, owner = idx.classes[ancestor]
+            if name in owner.class_attrs:
+                break
+            if name in owner.methods:
+                if abstract := _abstract_methods(owner_mod, owner.name).get(name):
+                    required[name] = abstract
+                break
+    contract = _AbstractContract(has_abc, mro, required)
+    cache[cls] = contract
+    return contract
+
+
+def _broken_abstract_constructors(ctx: CheckContext) -> Iterator[Finding]:
+    """Report instantiated subclasses made abstract by a changed base class."""
+    added: set[str] = set()
+    descendants: set[str] = set()
+    idx = ctx.index
+    cache: dict[str, _AbstractContract | None] = {}
+    for m in ctx.changed_modules(importable_only=True):
+        base = ctx.base_modules.get(m.path)
+        if base is None:
+            continue
+        for name in m.classes.keys() & base.classes.keys():
+            new_methods = _abstract_methods(m, name)
+            if not new_methods:
+                continue
+            owner = f"{m.name}.{name}"
+            contract = _abstract_contract(idx, owner, cache)
+            if contract is None or not contract.has_abc:
+                continue
+            methods = new_methods.keys() - _abstract_methods(base, name).keys()
+            if methods:
+                added.update(f"{owner}.{method}" for method in methods)
+                descendants.update(idx.descendants(owner))
+    if not added:
+        return
+
+    before = _before_index(ctx)
+    old_cache: dict[str, _AbstractContract | None] = {}
+    checked: set[str] = set()
+    for caller in idx.every_module():
+        if caller.parse_error:
+            continue
+        for nc in caller.name_calls:
+            if nc.call.expects_error:
+                continue
+            ref = idx.resolve_dotted(caller, nc.callee)
+            if ref is None or ref.kind != "class" or ref.fq not in descendants or ref.fq in checked:
+                continue
+            checked.add(ref.fq)
+            current = _abstract_contract(idx, ref.fq, cache)
+            if current is None or not current.required:
+                continue
+            missing = [
+                sym
+                for sym in current.required.values()
+                if (fq := f"{sym.module}.{sym.qualname}") in added and fq.rsplit(".", 1)[0] != ref.fq
+            ]
+            if len(missing) != len(current.required):
+                continue
+            old = _abstract_contract(before, ref.fq, old_cache)
+            if old is None or old.required:
+                continue
+            m, info = idx.classes[ref.fq]
+            for method in sorted(missing, key=lambda sym: sym.name):
+                yield finding(
+                    "WC202",
+                    Severity.ERROR,
+                    m,
+                    info.line,
+                    f"`{info.name}` is instantiated at {caller.path}:{nc.call.line} but lacks "
+                    f"the new abstract method `{method.qualname}`",
+                    f"Implement `{method.name}` on `{info.name}` to satisfy {method.path}:{method.line}.",
+                    ref.fq,
+                )
+
+
 def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
     """WC202: callers broken by a new signature, to or from async, a property/method change or a lost context manager."""
     yield from _property_calls(ctx)
     yield from _former_property_reads(ctx)
     yield from _async_callers(ctx)
     yield from _lost_context_manager_uses(ctx)
+    yield from _broken_abstract_constructors(ctx)
     changed = _changed_signatures(ctx)
     if not changed:
         return
