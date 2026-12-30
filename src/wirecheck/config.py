@@ -170,7 +170,7 @@ RULE_DOCS = {
     "that the `__all__` of its module still lists. "
     "Example: renaming `get_user` to `fetch_user` while api.py still imports `get_user`.",
     "WC301": "A new top-level function or class is never used anywhere in the project (or only by tests). "
-    "Example: a new `send_invoice()` that no code path calls.",
+    "Also reports when an existing function adds a parameter its body never reads.",
     "WC302": "A new module is not imported anywhere and is not an entry point, script, test or "
     "framework-loaded file. Example: services/billing.py that nothing imports.",
     "WC303": "A new module sits beside siblings that one hub module registers, and the hub does not register it. "
