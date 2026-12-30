@@ -167,10 +167,80 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
             yield acc.call, target
 
 
+def _uses_module_registry(m: Module) -> bool:
+    # A read can be followed by a write through an alias, or by changing a module's __class__.
+    return "modules" in m.referenced_names or any(imp.module == "sys" and imp.name == "modules" for imp in m.imports)
+
+
+def _known_module_call(idx: ProjectIndex, m: Module, callee: str, imp: ImportRef) -> Module | None:
+    """Resolve a directly imported module without guessing about package attributes."""
+    ref = idx.resolve_dotted(m, callee)
+    if ref is None or ref.kind != "module":
+        return None
+    edge_count = 0
+    if imp.name is not None:
+        if callee != imp.alias or ref.fq != f"{imp.module}.{imp.name}":
+            return None
+        edge_count = 1
+    elif "." in callee:
+        if imp.alias != imp.module or not (callee == imp.module or imp.module.startswith(callee + ".")):
+            return None
+        edge_count = callee.count(".")
+
+    parts = ref.fq.split(".")
+    for depth in range(1, len(parts) + 1):
+        mod = idx.modules.get(".".join(parts[:depth]))
+        if mod is None:  # namespace package
+            continue
+        if mod.parse_error or _uses_module_registry(mod):
+            return None
+        if len(parts) - edge_count <= depth < len(parts):
+            member = parts[depth]
+            if (
+                mod.has_module_getattr
+                or mod.has_star_import
+                or member in mod.top_bound
+                or member in idx.foreign_attr_stores
+            ):
+                return None
+    return idx.modules[ref.fq]
+
+
+def _calls_to_modules(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    if m.language != "python" or m.has_star_import or _uses_module_registry(m):
+        return
+    idx = ctx.index
+    base = ctx.base_modules.get(m.path)
+    for nc in m.name_calls:
+        call = nc.call
+        if call.expects_error:
+            continue
+        root = nc.callee.split(".", 1)[0]
+        imp = idx._import_binding(m, root)
+        if imp is None or imp.in_function or imp.type_checking or imp.in_try:
+            continue
+        if not ctx.changes.touches(m.path, call.line, call.end_line or call.line):
+            old = idx._import_binding(base, root) if base is not None else None
+            if old is not None and (old.module, old.name, old.alias) == (imp.module, imp.name, imp.alias):
+                continue
+        target = _known_module_call(idx, m, nc.callee, imp)
+        if target is not None:
+            yield finding(
+                "WC201",
+                Severity.ERROR,
+                m,
+                call.line,
+                f"`{nc.callee}` is the project module `{target.name}`, which is not callable",
+                f"Import a callable from `{target.name}` ({target.path}), or call one of its members explicitly.",
+                target.name,
+            )
+
+
 def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
-    """WC201: new calls to project callables with arguments they do not accept."""
+    """WC201: calls to modules or calls with incompatible arguments."""
     yield from methods_without_self(ctx)
     for m in ctx.changed_modules():
+        yield from _calls_to_modules(ctx, m)
         for call, target in _call_targets(ctx, m):
             if not ctx.is_new_line(m, call.line):
                 continue

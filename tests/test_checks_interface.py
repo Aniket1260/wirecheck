@@ -66,6 +66,79 @@ def _append(path: str, text: str) -> dict:
 
 # WC201 ------------------------------------------------------------------------------
 @pytest.mark.parametrize(
+    ("import_line", "call"),
+    [
+        ("from app import store", "store(1)"),
+        ("from app import store as storage", "storage(*args)"),
+        ("import app.store as storage", "storage()"),
+        ("import app.store", "app.store()"),
+    ],
+)
+def test_wc201_calling_a_project_module(repo, import_line, call):
+    repo.write({"app/store.py": "def load(): ...\n"}).commit()
+    repo.write({"app/api.py": f"{import_line}\n\n{call}\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert (f.path, f.line, f.symbol) == ("app/api.py", 3, "app.store")
+    assert "not callable" in f.message and "app/store.py" in f.hint
+
+
+def test_wc201_calling_a_module_after_only_the_import_changes(repo):
+    repo.write(
+        {
+            "app/store.py": "def store(value): return value\n",
+            "app/api.py": "from app.store import store\n\nstore(1)\n",
+        }
+    ).commit()
+    repo.write({"app/api.py": "from app import store\n\nstore(1)\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert (f.line, f.symbol) == (3, "app.store")
+
+
+@pytest.mark.parametrize(
+    ("package", "module", "caller"),
+    [
+        ("", "def load(value): return value\n", "from app.store import load\nload(1)\n"),
+        (
+            "from app.store import load as store\n",
+            "def load(value): return value\n",
+            "from app import store\nstore(1)\n",
+        ),
+        ("", "", "import external as store\nstore(1)\n"),
+        ("", "", "from app import store\ndef run(store):\n    return store(1)\n"),
+        ("", "", "from app import store\nstore = lambda value: value\nstore(1)\n"),
+        ("", "import sys\nsys.modules[__name__] = lambda: 1\n", "from app import store\nstore()\n"),
+        (
+            "",
+            "from sys import modules as registry\nregistry[__name__] = lambda: 1\n",
+            "import app.store as store\nstore()\n",
+        ),
+        ("", "", "import pytest\nfrom app import store\nwith pytest.raises(TypeError):\n    store()\n"),
+    ],
+    ids=[
+        "function",
+        "callable re-export",
+        "external",
+        "shadowed",
+        "rebound",
+        "module replacement",
+        "registry alias",
+        "expected error",
+    ],
+)
+def test_wc201_module_call_near_misses(repo, package, module, caller):
+    repo.write({"app/__init__.py": package, "app/store.py": module}).commit()
+    repo.write({"app/api.py": caller})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_leaves_an_existing_module_call_alone(repo):
+    caller = "from app import store\n\nstore()\n"
+    repo.write({"app/store.py": "", "app/api.py": caller}).commit()
+    repo.write({"app/api.py": caller + "\nflag = True\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
     "call, problem",
     [
         ('create_user("a", role="admin")', "has no parameter `role`"),
