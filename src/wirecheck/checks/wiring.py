@@ -356,7 +356,10 @@ def _unused_added_parameters(ctx: CheckContext, m: Module) -> Iterator[Finding]:
             continue
         if sym.kind == "method":
             owner = sym.qualname.rsplit(".", 1)[0]
-            bases = ctx.index.class_bases(f"{m.name}.{owner}")
+            idx, cls = ctx.index, f"{m.name}.{owner}"
+            if any((info := idx.class_info(d)) and sym.name in info[1].methods for d in idx.descendants(cls)):
+                continue  # a subclass may read it
+            bases = idx.class_bases(cls)
             if any(
                 parent is None
                 or (

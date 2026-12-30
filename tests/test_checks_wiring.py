@@ -777,3 +777,17 @@ def test_wc303_old_duplicate_route_stays_silent_when_the_function_line_changes(r
     repo.write({"app/web.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n" + routes}).commit("old duplicate")
     repo.write({"app/web.py": (repo.root / "app/web.py").read_text().replace("def show_cart()", "def show_cart(q)")})
     assert not findings_for(repo.check(), "WC303")
+
+
+@pytest.mark.parametrize("body", ["return vars()", "del retries\n    return url"])
+def test_wc301_a_parameter_that_is_used_or_dropped_on_purpose_is_silent(repo, body):
+    repo.write({"app/net.py": "def load(url):\n    return url\n"}).commit()
+    repo.write({"app/net.py": f"def load(url, retries=3):\n    {body}\n"})
+    assert not findings_for(repo.check(), "WC301")
+
+
+def test_wc301_a_parameter_that_a_subclass_reads_is_silent(repo):
+    code = "class Base:\n    def go(self, a{0}):\n        return a\n\n\nclass Sub(Base):\n    def go(self, a{0}):\n        return a{1}\n"
+    repo.write({"app/net.py": code.format("", "")}).commit()
+    repo.write({"app/net.py": code.format(", b=1", " + b")})
+    assert not findings_for(repo.check(), "WC301")
