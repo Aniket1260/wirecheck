@@ -101,6 +101,8 @@ def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
     """Stubs that are meant to be empty: no-ops, abstract methods, hook specifications, dunders."""
     if sym.kind not in ("function", "method") or sym.is_dunder:
         return True
+    if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
+        return True
     if (
         m.sets_down_revision
         and sym.kind == "function"
@@ -108,8 +110,6 @@ def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
         and sym.stub in {"pass", "ellipsis", "docstring"}
     ):
         return True  # Alembic permits empty migration hooks, including merge revisions.
-    if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
-        return True
     # e.g. a hook specification whose body is meant to be empty
     return any(
         d not in _ABSTRACT_DECORATORS and d not in ("staticmethod", "classmethod", "property") for d in sym.decorators
