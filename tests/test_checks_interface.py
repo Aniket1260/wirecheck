@@ -1672,3 +1672,16 @@ def test_wc201_click_group_command_and_imported_names(repo):
 def test_wc201_click_near_misses_stay_silent(repo, decorated):
     repo.write({"app/cli.py": f"import click\n\n\n{decorated}    return 1\n"})
     assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "init",
+    [
+        "import importlib\nfor n in ['store']:\n    globals()[n] = getattr(importlib.import_module('app.' + n), n)\n",
+        "import app\nimport app.store as s\nsetattr(app, 'store', s.store)\n",
+    ],
+)
+def test_wc201_module_call_is_silent_when_the_package_binds_names_at_run_time(tmp_path, init):
+    repo = Repo(tmp_path).write({"app/__init__.py": init, "app/store.py": "def store(x):\n    return x\n"}).commit()
+    repo.write({"app/m.py": "from app import store\n\nstore(1)\n"})
+    assert not findings_for(repo.check(), "WC201")

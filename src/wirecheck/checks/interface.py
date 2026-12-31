@@ -192,7 +192,7 @@ def _known_module_call(idx: ProjectIndex, m: Module, callee: str, imp: ImportRef
         mod = idx.modules.get(".".join(parts[:depth]))
         if mod is None:  # namespace package
             continue
-        if mod.parse_error or _uses_module_registry(mod):
+        if mod.parse_error or _uses_module_registry(mod) or mod.referenced_names & {"globals", "setattr"}:
             return None
         if len(parts) - edge_count <= depth < len(parts):
             member = parts[depth]
