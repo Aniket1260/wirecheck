@@ -21,6 +21,7 @@
 - WC403 warns when a new test has the name of another test in the same module or class, so only one of them runs (#107).
 
 **Fewer false alarms**
+- Allow implicit `get_config` under `WC104` in `jupyter_*_config.py` and `ipython_config.py` files (#534, closes #299).
 - The claim check and `wirecheck trust` read the test runs of a Claude Code subagent from its own log (#381). They count
   only when nothing else could have changed the files meanwhile; otherwise the answer stays `unknown`.
 - WC101 and WC103 leave a submodule alone that git ignores, such as `from app import thing_pb2` with `*_pb2.py` in

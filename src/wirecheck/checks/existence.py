@@ -1404,6 +1404,12 @@ def _has_snakemake_file(ctx: CheckContext) -> bool:
     return any(PurePosixPath(p).name == "Snakefile" or p.endswith(".smk") for p in paths)
 
 
+def _is_jupyter_or_ipython_config(m: Module) -> bool:
+    """Whether the file is a Jupyter or IPython config file."""
+    name = PurePosixPath(m.path).name
+    return name == "ipython_config.py" or fnmatch(name, "jupyter_*_config.py")
+
+
 def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
     """WC104: names read in new code that no scope visible from the line binds."""
     all_names: set[str] | None = None
@@ -1429,6 +1435,8 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
                     has_snakemake_file = _has_snakemake_file(ctx)
                 if has_snakemake_file:
                     continue
+            if use.name == "get_config" and _is_jupyter_or_ipython_config(m):
+                continue
             reported.add(use.name)
             if isinstance(use, HiddenUse):
                 yield finding(
