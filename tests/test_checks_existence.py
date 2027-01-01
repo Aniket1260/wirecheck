@@ -2764,3 +2764,171 @@ def test_wc104_multiline_statement_ignore(repo, first):
     for _ in range(2):
         (f,) = findings_for(repo.check(use_cache=True), "WC104")
         assert "`unrelated`" in f.message
+
+
+@pytest.mark.parametrize(
+    "decorator_import, decorator",
+    [
+        ("from functools import cached_property\n", "@cached_property"),
+        ("", "@property"),
+    ],
+)
+def test_wc105_uses_annotated_property_return_type(repo, decorator_import, decorator):
+    repo.write(
+        {
+            "app/shop.py": (
+                f"{decorator_import}"
+                "class Cart:\n"
+                "    def total(self) -> int:\n"
+                "        return 0\n\n"
+                "class Order:\n"
+                f"    {decorator}\n"
+                "    def cart(self) -> Cart:\n"
+                "        return Cart()\n\n"
+                "    def pay(self):\n"
+                "        return self.cart.totl()\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`self.cart.totl`" in f.message
+    assert "`total()`" in f.hint
+
+
+def test_wc105_property_with_setter_keeps_getter_return_type(repo):
+    repo.write(
+        {
+            "app/shop.py": (
+                "class Cart:\n"
+                "    def total(self) -> int:\n"
+                "        return 0\n\n"
+                "class Order:\n"
+                "    @property\n"
+                "    def cart(self) -> Cart:\n"
+                "        return Cart()\n\n"
+                "    @cart.setter\n"
+                "    def cart(self, value):\n"
+                "        pass\n\n"
+                "    def pay(self):\n"
+                "        return self.cart.totl()\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`self.cart.totl`" in f.message
+
+
+def test_wc105_property_silent_when_subclass_overrides_property(repo):
+    repo.write(
+        {
+            "app/shop.py": (
+                "class Cart:\n"
+                "    def total(self) -> int:\n"
+                "        return 0\n\n"
+                "class SpecialCart:\n"
+                "    def totl(self) -> int:\n"
+                "        return 1\n\n"
+                "class Order:\n"
+                "    @property\n"
+                "    def cart(self) -> Cart:\n"
+                "        return Cart()\n\n"
+                "    def pay(self):\n"
+                "        return self.cart.totl()\n"
+            ),
+            "app/special.py": (
+                "from app.shop import Order, SpecialCart\n\n"
+                "class SpecialOrder(Order):\n"
+                "    @property\n"
+                "    def cart(self) -> SpecialCart:\n"
+                "        return SpecialCart()\n"
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_property_silent_when_unannotated(repo):
+    repo.write(
+        {
+            "app/shop.py": (
+                "from functools import cached_property\n\n"
+                "class Order:\n"
+                "    @cached_property\n"
+                "    def cart(self):\n"
+                "        return object()\n\n"
+                "    def pay(self):\n"
+                "        return self.cart.totl()\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_property_silent_for_async_getter(repo):
+    repo.write(
+        {
+            "app/shop.py": (
+                "class Item:\n"
+                "    def name(self):\n"
+                "        return 'x'\n\n"
+                "class Order:\n"
+                "    @property\n"
+                "    async def it(self) -> Item:\n"
+                "        return Item()\n\n"
+                "    def use(self):\n"
+                "        return self.it.send(None)\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_property_silent_with_extra_decorator(repo):
+    repo.write(
+        {
+            "app/shop.py": (
+                "def wrap(fn):\n"
+                "    return fn\n\n"
+                "class Item:\n"
+                "    def name(self):\n"
+                "        return 'x'\n\n"
+                "class Order:\n"
+                "    @property\n"
+                "    @wrap\n"
+                "    def it(self) -> Item:\n"
+                "        return Item()\n\n"
+                "    def use(self):\n"
+                "        return self.it.other()\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "rebind",
+    [
+        "    it = 'text'\n",
+        "    it: str = 'text'\n",
+        "    if True:\n        it = 'text'\n",
+    ],
+    ids=["assign", "ann-assign", "conditional-assign"],
+)
+def test_wc105_property_silent_when_rebound_later_in_class(repo, rebind):
+    repo.write(
+        {
+            "app/shop.py": (
+                "class Item:\n"
+                "    def name(self):\n"
+                "        return 'x'\n\n"
+                "class Order:\n"
+                "    @property\n"
+                "    def it(self) -> Item:\n"
+                "        return Item()\n\n"
+                f"{rebind}\n"
+                "    def use(self):\n"
+                "        return self.it.upper()\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
