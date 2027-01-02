@@ -66,6 +66,31 @@ def _append(path: str, text: str) -> dict:
 
 # WC201 ------------------------------------------------------------------------------
 @pytest.mark.parametrize(
+    ("declaration", "reports"),
+    [("global save", True), ("nonlocal save", False), ("", False)],
+)
+def test_wc201_nested_call_respects_the_scope_of_its_callee(repo, declaration, reports):
+    repo.write(
+        {
+            "app/save.py": "def save(a, b=1):\n"
+            "    return a + b\n\n"
+            "def outer(save):\n"
+            "    def inner():\n"
+            f"        {declaration}\n"
+            "        return save(1, 2, 3)\n"
+            "    return inner\n"
+        }
+    )
+    findings = findings_for(repo.check(), "WC201")
+    if reports:
+        (f,) = findings
+        assert (f.line, f.symbol) == (7, "app.save.save")
+        assert "takes at most 2 positional argument(s)" in f.message
+    else:
+        assert not findings
+
+
+@pytest.mark.parametrize(
     "call, problem",
     [
         ('create_user("a", role="admin")', "has no parameter `role`"),
