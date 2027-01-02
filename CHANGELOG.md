@@ -82,6 +82,8 @@
   unless the project does this often (#410).
 - WC401 warns when the real body of an existing function became a single `return` of a constant, such as
   `return True` (#106).
+- WC303 reports the same method and path declared in two files on one app or router that both import from the same
+  project module (#620).
 
 ## 0.6.0 (2026-12-28)
 
