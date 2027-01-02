@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import ast
 import math
+import ntpath
+import posixpath
 import re
 from collections import Counter
-from collections.abc import Container
+from collections.abc import Container, Mapping
 
 from .model import CallSite, ClassInfo, ImportRef, ParamSpec, PatchTarget
 
@@ -73,7 +75,7 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "TODO",
         re.compile(
             # Distinguish todo-domain nouns from unfinished-work markers.
-            r"(?<![A-Za-z])(?:"
+            r"(?<![A-Za-z])(?!TODO\.md\b)(?:"
             r"(?<!\ba )(?<!\bthe )TODO"
             r"|TODO(?![ \t]+(?:items?|lists?|apps?|tasks?)\b)"
             r"|FIXME)(?![A-Za-z])"
@@ -84,7 +86,8 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "XXX/HACK",
         re.compile(
-            r"(?<![A-Za-z])(?:XXX|HACK)(?![A-Za-z])"
+            # Skip both three-letter groups in the phone placeholder XXX-XXX-XXXX.
+            r"(?<![A-Za-z])(?:(?<!XXX-)XXX(?!-XXX-XXXX\b)|HACK)(?![A-Za-z])"
             r"|(?i:\bquick hack until (?:the )?api is ready\b)"
         ),
     ),
@@ -229,6 +232,24 @@ def param_spec(args: ast.arguments) -> ParamSpec:
     )
 
 
+def unread_parameters(node: FunctionNode, parameters: dict[str, int]) -> list[str]:
+    reads: set[str] = set()
+    for stmt in node.body:
+        for part in ast.walk(stmt):
+            if isinstance(part, ast.Call) and dotted(part.func) in {
+                "locals",
+                "builtins.locals",
+                "vars",
+                "builtins.vars",
+            }:
+                return []
+            if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load | ast.Del):  # `del x`: unused on purpose
+                reads.add(part.id)
+            if isinstance(part, ast.AugAssign) and isinstance(part.target, ast.Name):
+                reads.add(part.target.id)
+    return [name for name in parameters if not name.startswith("_") and name not in reads]
+
+
 def annotation_type(node: ast.expr | None) -> str:
     """The single class an annotation names, as written, or "" when it is not one class."""
     if node is None:
@@ -257,6 +278,60 @@ def annotation_type(node: ast.expr | None) -> str:
         if isinstance(left, ast.Constant) and left.value is None:
             return annotation_type(right)
     return ""
+
+
+# `x: list[Cart]` says that a `for` loop over `x` gives carts. A `dict` gives its keys, so it is not here.
+_BUILTIN_CONTAINERS = ("list", "set", "tuple")
+_TYPING_CONTAINERS = {
+    "typing": ("List", "Set", "Tuple", "Iterable", "Sequence"),
+    "collections.abc": ("Iterable", "Sequence"),
+}
+
+
+def item_containers(tree: ast.Module, shadowed: set[str]) -> set[str]:
+    """How this module writes the containers of `item_type`. A project's own `Sequence` is not one."""
+    found = set(_BUILTIN_CONTAINERS) - shadowed
+    other: set[str] = set()  # names that something else binds
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            members = _TYPING_CONTAINERS.get(node.module or "", ()) if not node.level else ()
+            for alias in node.names:
+                (found if alias.name in members else other).add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _TYPING_CONTAINERS:
+                    prefix = alias.asname or alias.name
+                    found |= {f"{prefix}.{member}" for member in _TYPING_CONTAINERS[alias.name]}
+        elif isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            other.add(node.name)
+    return found - other
+
+
+def _pattern_and_handler_names(node: ast.AST) -> str | None:
+    """A name that is bound without an `ast.Name` node: by a `match` pattern or by `except ... as`."""
+    if isinstance(node, ast.MatchAs | ast.MatchStar | ast.ExceptHandler):
+        return node.name
+    return node.rest if isinstance(node, ast.MatchMapping) else None
+
+
+def item_type(node: ast.expr | None, containers: set[str]) -> str:
+    """The class of every item of an annotated container, or "" when it is not one known class."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            return item_type(ast.parse(node.value, mode="eval").body, containers)
+        except SyntaxError:
+            return ""
+    if not isinstance(node, ast.Subscript) or dotted(node.value) not in containers:
+        return ""
+    inner = node.slice
+    if dotted(node.value).rsplit(".", 1)[-1].lower() == "tuple":
+        # Only `tuple[X, ...]` has one item type. `tuple[X]` and `tuple[X, Y]` stay unknown.
+        if not (isinstance(inner, ast.Tuple) and len(inner.elts) == 2):
+            return ""
+        inner, rest = inner.elts
+        if not (isinstance(rest, ast.Constant) and rest.value is Ellipsis):
+            return ""
+    return annotation_type(inner)
 
 
 def constructor_type(value: ast.expr | None) -> str:
@@ -299,12 +374,27 @@ def value_type(value: ast.expr | None, names: dict[str, str]) -> str:
 
 
 def call_site(node: ast.Call) -> CallSite:
+    # `*[a, b]` and `**{"k": v}` can be read, so they count like arguments written out.
+    args: list[ast.expr] = []
+    for arg in node.args:
+        literal = isinstance(arg, ast.Starred) and isinstance(arg.value, (ast.List, ast.Tuple))
+        args += arg.value.elts if literal else [arg]
+    kwnames: list[str] = []
+    kwstar = False
+    for keyword in node.keywords:
+        if keyword.arg:
+            kwnames.append(keyword.arg)
+            continue
+        keys = keyword.value.keys if isinstance(keyword.value, ast.Dict) else [None]
+        names = [k.value for k in keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+        kwnames += names
+        kwstar = kwstar or len(names) < len(keys)
     return CallSite(
         line=node.lineno,
-        nargs=sum(1 for a in node.args if not isinstance(a, ast.Starred)),
-        kwnames=[k.arg for k in node.keywords if k.arg],
-        star=any(isinstance(a, ast.Starred) for a in node.args),
-        kwstar=any(k.arg is None for k in node.keywords),
+        nargs=sum(1 for a in args if not isinstance(a, ast.Starred)),
+        kwnames=kwnames,
+        star=any(isinstance(a, ast.Starred) for a in args),
+        kwstar=kwstar,
         end_line=node.end_lineno or node.lineno,
     )
 
@@ -362,22 +452,31 @@ def _truth_parts(node: ast.expr) -> list[ast.expr]:
     return [p for v in node.values for p in _truth_parts(v)] if isinstance(node, ast.BoolOp) else [node]
 
 
-def result_uses(tree: ast.Module) -> dict[int, str]:
-    """`id(call)` -> `CallSite.result_use` for every call whose result is awaited or used as a plain value."""
+def result_uses(tree: ast.Module) -> tuple[dict[int, str], dict[int, str]]:
+    """`id(call)` -> `CallSite.result_use` for every call whose result is awaited or used as a plain value,
+    and `id(call)` -> `CallSite.sequence_use`."""
     uses: dict[int, str] = {}
+    sequences: dict[int, str] = {}
     builtin_args: list[tuple[str, int]] = []
     names: dict[tuple[int, str], list[ast.Name]] = {}  # (function, name) -> where the function reads or binds it
     shared: set[tuple[int, str]] = set()  # names that a nested or an outer function may use as well
     stored: list[tuple[int, str, int]] = []  # `x = load()` in a function: (function, "x", id of the call)
     rebound: set[str] = set()  # builtins to which the file gives another meaning
+    tried: set[int] = set()  # inside `try: ... except TypeError`, where an `await` may fail on purpose
     todo: list[tuple[ast.AST, tuple[int, ...]]] = [(tree, ())]
     while todo:
         node, functions = todo.pop()
         if isinstance(node, _USES_VALUES):
             for part in _used_as_value(node):
                 uses[id(part)] = "value"
+            if isinstance(node, ast.Subscript):
+                sequences[id(node.value)] = "[...]"
+        if isinstance(node, (ast.Try, ast.TryStar)) and any(
+            _names_exception(h.type, {"TypeError"}) for h in node.handlers
+        ):
+            tried.update(id(sub) for sub in _walk_own(node.body))
         match node if isinstance(node, _TELLS_USE) else None:
-            case ast.Await(value=value):
+            case ast.Await(value=value) if id(node) not in tried:
                 uses[id(value)] = "await"
             case ast.Name(id=name, ctx=ctx):
                 if functions:
@@ -405,6 +504,8 @@ def result_uses(tree: ast.Module) -> dict[int, str]:
             functions = (*functions, id(node))
         todo += [(c, functions) for c in ast.iter_child_nodes(node) if not isinstance(c, _LEAVES)]
     uses.update((arg, "value") for name, arg in builtin_args if name not in rebound)
+    if not {"len", "*"} & rebound:  # a star import may bring its own `len`
+        sequences.update((arg, "len()") for name, arg in builtin_args if name == "len")
     for function, name, call in stored:
         found = names[(function, name)]
         reads = [n for n in found if isinstance(n.ctx, ast.Load)]
@@ -412,7 +513,7 @@ def result_uses(tree: ast.Module) -> dict[int, str]:
         once = (function, name) not in shared and len(found) == len(reads) + 1
         if once and all(uses.get(id(n)) == "value" for n in reads):
             uses[call] = "value"
-    return uses
+    return uses, sequences
 
 
 _PLAIN_TYPES = {"int", "float", "bool", "str", "bytes", "complex", "list", "tuple", "dict", "set", "frozenset", "None"}
@@ -433,7 +534,191 @@ def _never_awaitable(node: ast.expr | None, plain_names: Container[str] = ()) ->
     return False
 
 
-def call_result(node: FunctionNode) -> str:
+def _normal_exit_paths(body: list[ast.stmt]) -> tuple[bool, bool] | None:
+    """(Can fall through, can return normally); None for uncertain flow."""
+    falls_through = True
+    returns = False
+    for stmt in body:
+        if not falls_through:
+            break
+        if isinstance(stmt, ast.Return):
+            returns = True
+            falls_through = False
+        elif isinstance(stmt, ast.Raise):
+            falls_through = False
+        elif isinstance(stmt, ast.If):
+            left = _normal_exit_paths(stmt.body)
+            right = _normal_exit_paths(stmt.orelse)
+            if left is None or right is None:
+                return None
+            if isinstance(stmt.test, ast.Constant):
+                left = right = left if bool(stmt.test.value) else right
+            falls_through = left[0] or right[0]
+            returns = returns or left[1] or right[1]
+        elif isinstance(
+            stmt, (ast.For, ast.AsyncFor, ast.While, ast.Try, ast.TryStar, ast.With, ast.AsyncWith, ast.Match)
+        ):
+            return None
+    return falls_through, returns
+
+
+def returns_only_none(node: FunctionNode) -> bool:
+    """Whether a plain function's explicit returns and fall-through produce only None.
+    Nested scopes are ignored; decorated, async, stub and generator functions are excluded.
+    """
+    if isinstance(node, ast.AsyncFunctionDef) or node.decorator_list or stub_kind(node) or is_generator(node):
+        return False
+    paths = _normal_exit_paths(node.body)
+    if paths is None or not any(paths):
+        return False
+    return all(
+        sub.value is None or isinstance(sub.value, ast.Constant) and sub.value.value is None
+        for sub in _walk_own(node.body)
+        if isinstance(sub, ast.Return)
+    )
+
+
+_EXIT_NAMES = ("exit", "_exit", "abort", "fail", "die")
+
+
+def _always_leaves(body: list[ast.stmt]) -> bool:
+    """No way through `body` reaches its end: each one returns, raises or loops for ever."""
+    match body[-1] if body else None:
+        case ast.Return() | ast.Raise():
+            return True
+        case ast.If(body=then, orelse=other):
+            return _always_leaves(then) and _always_leaves(other)
+        case ast.Try(body=tried, handlers=handlers, orelse=other, finalbody=final):
+            if final and _always_leaves(final):
+                return True
+            return _always_leaves(other or tried) and all(_always_leaves(h.body) for h in handlers)
+        case ast.Match(cases=cases):
+            last = cases[-1]
+            complete = isinstance(last.pattern, ast.MatchAs) and last.pattern.pattern is None and last.guard is None
+            return complete and all(_always_leaves(c.body) for c in cases)
+        case ast.While(test=ast.Constant(value=test), body=loop) if test:
+            return not any(isinstance(n, ast.Break) for n in _walk_own(loop))
+    return False
+
+
+def _may_end_the_program(body: list[ast.stmt]) -> bool:
+    """The last step calls something like `sys.exit`, so the function may never give a result."""
+    match body[-1] if body else None:
+        case ast.Expr(value=ast.Call(func=func)):
+            name = dotted(func).rsplit(".", 1)[-1]
+            return name in _EXIT_NAMES or name.lstrip("_").startswith("raise")
+        case ast.If(body=then, orelse=other):
+            return _may_end_the_program(then) or _may_end_the_program(other)
+    return False
+
+
+def return_kind(node: FunctionNode) -> str:
+    """`Symbol.return_kind` of a plain function; async functions, generators and placeholders are ""."""
+    if isinstance(node, ast.AsyncFunctionDef) or stub_kind(node) or is_generator(node):
+        return ""
+    returns = [sub for sub in _walk_own(node.body) if isinstance(sub, ast.Return)]
+    given = [sub.value is not None and not _is_none(sub.value) for sub in returns]
+    if given and all(given):
+        return "value" if _always_leaves(node.body) else ""
+    if any(given) or (not returns and _always_leaves(node.body)) or _may_end_the_program(node.body):
+        return ""
+    if node.returns is not None and dotted(node.returns).rsplit(".", 1)[-1] in ("NoReturn", "Never"):
+        return ""
+    return "none"
+
+
+def none_result_uses(tree: ast.Module) -> dict[int, list[tuple[str, int]]]:
+    """`id(call)` -> all (use kind, line) pairs for direct and simply stored calls."""
+    bindings: dict[tuple[int, str], list[ast.Call]] = {}
+    stores: Counter[tuple[int, str]] = Counter()
+    loads: Counter[tuple[int, str]] = Counter()  # every read of a name, and the reads that need a value
+    bases: Counter[tuple[int, str]] = Counter()
+    protected: set[int] = set()
+    declared_elsewhere: set[str] = set()
+    scopes: dict[int, int] = {}
+    todo: list[tuple[ast.AST, int]] = [(tree, 0)]
+    while todo:
+        node, scope = todo.pop()
+        scopes[id(node)] = scope
+        if isinstance(node, (ast.Try, ast.TryStar)) and any(
+            h.type is None or _names_exception(h.type, {"AttributeError", "TypeError", "Exception", "BaseException"})
+            for h in node.handlers
+        ):
+            protected.update(id(sub) for sub in _walk_own(node.body))
+        if isinstance(node, (ast.With, ast.AsyncWith)) and (
+            suppresses_attribute_error(node) or expects_attribute_error(node) or expects_call_error(node)
+        ):
+            protected.update(id(sub) for sub in _walk_own(node.body))
+        match node:
+            case ast.Attribute(value=ast.Name(id=name)) | ast.Subscript(value=ast.Name(id=name)):
+                bases[(scope, name)] += 1
+            case (
+                ast.For(iter=ast.Name(id=name))
+                | ast.AsyncFor(iter=ast.Name(id=name))
+                | ast.comprehension(iter=ast.Name(id=name))
+            ):
+                bases[(scope, name)] += 1
+        match node:
+            case ast.Name(id=name, ctx=ast.Load()):
+                loads[(scope, name)] += 1
+            case ast.Name(id=name, ctx=ast.Store() | ast.Del()):
+                stores[(scope, name)] += 1
+            case ast.arg(arg=name):
+                stores[(scope, name)] += 1
+            case ast.ExceptHandler(name=name) if name is not None:
+                stores[(scope, name)] += 1
+            case ast.MatchAs(name=name) | ast.MatchStar(name=name) if name is not None:
+                stores[(scope, name)] += 1
+            case ast.MatchMapping(rest=name) if name is not None:
+                stores[(scope, name)] += 1
+            case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+                stores[(scope, name)] += 1
+            case ast.alias(name=name, asname=asname):
+                stores[(scope, asname or name.split(".", 1)[0])] += 1
+            case ast.Global(names=names) | ast.Nonlocal(names=names):
+                declared_elsewhere.update(names)
+            case ast.Assign(targets=[ast.Name(id=name)], value=ast.Call() as call):
+                bindings.setdefault((scope, name), []).append(call)
+            case ast.AnnAssign(target=ast.Name(id=name), value=ast.Call() as call):
+                bindings.setdefault((scope, name), []).append(call)
+        child_scope = id(node) if isinstance(node, _SCOPE_NODES) else scope
+        todo.extend((child, child_scope) for child in ast.iter_child_nodes(node))
+
+    uses: dict[int, list[tuple[str, int]]] = {}
+
+    def record(expr: ast.expr, kind: str, line: int, scope: int) -> None:
+        call: ast.Call | None = expr if isinstance(expr, ast.Call) else None
+        if isinstance(expr, ast.Name):
+            key = (scope, expr.id)
+            # Any other read may be a check: `if s:`, `isinstance(s, dict)`, `match s:`.
+            if expr.id not in declared_elsewhere and stores[key] == 1 and loads[key] == bases[key]:
+                assigned = bindings.get(key, [])
+                if len(assigned) == 1:
+                    call = assigned[0]
+        if call is not None and (call.lineno, call.col_offset) <= (expr.lineno, expr.col_offset):
+            uses.setdefault(id(call), []).append((kind, line))
+
+    todo_nodes: list[ast.AST] = [tree]
+    while todo_nodes:
+        node = todo_nodes.pop()
+        scope = scopes[id(node)]
+        if id(node) in protected:
+            todo_nodes.extend(ast.iter_child_nodes(node))
+            continue
+        match node:
+            case ast.Attribute(value=value, attr=attr, lineno=line) if not hasattr(None, attr):
+                record(value, "attribute", line, scope)
+            case ast.Subscript(value=value, lineno=line):
+                record(value, "subscript", line, scope)
+            case ast.For(iter=iterable, lineno=line) | ast.AsyncFor(iter=iterable, lineno=line):
+                record(iterable, "iteration", line, scope)
+            case ast.comprehension(iter=iterable):
+                record(iterable, "iteration", iterable.lineno, scope)
+        todo_nodes.extend(ast.iter_child_nodes(node))
+    return uses
+
+
+def call_result(node: FunctionNode, trust_annotation: bool = True) -> str:
     """`Symbol.call_result` for an undecorated function, or one whose decorators keep its result."""
     returns: list[ast.Return] = []
     values: dict[str, list[ast.expr]] = {}  # `x = [1]` -> what the name is given
@@ -443,6 +728,7 @@ def call_result(node: FunctionNode) -> str:
     while todo:
         sub = todo.pop()
         if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            bound.update(name for inner in ast.walk(sub) if isinstance(inner, ast.Nonlocal) for name in inner.names)
             continue
         generator = generator or isinstance(sub, (ast.Yield, ast.YieldFrom))
         if isinstance(sub, ast.Return):
@@ -451,6 +737,8 @@ def call_result(node: FunctionNode) -> str:
             values.setdefault(sub.targets[0].id, []).append(sub.value)
         elif isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load):
             bound[sub.id] += 1
+        elif isinstance(sub, ast.MatchAs) and sub.name:
+            bound[sub.name] += 1
         elif isinstance(sub, (ast.Global, ast.Nonlocal)):
             bound.update(sub.names)
         todo += ast.iter_child_nodes(sub)
@@ -458,7 +746,7 @@ def call_result(node: FunctionNode) -> str:
         return "async generator" if generator else "coroutine"
     if generator:
         return "value"
-    if node.returns is not None:
+    if trust_annotation and node.returns is not None:
         declared = node.returns.value if isinstance(node.returns, ast.Subscript) else node.returns
         name = str(declared.value) if isinstance(declared, ast.Constant) else dotted(declared)
         return "value" if name in _PLAIN_TYPES else ""
@@ -467,6 +755,13 @@ def call_result(node: FunctionNode) -> str:
     bound.update(a.arg for a in ast.walk(node.args) if isinstance(a, ast.arg))
     plain_names = {n for n, given in values.items() if bound[n] == len(given) and all(map(_never_awaitable, given))}
     return "value" if all(_never_awaitable(r.value, plain_names) for r in returns) else ""
+
+
+def returns_plain_value(node: FunctionNode) -> bool:
+    """Whether every `return` of a plain function gives a literal or nothing, whatever its annotation says."""
+    if isinstance(node, ast.AsyncFunctionDef) or node.decorator_list or is_generator(node):
+        return False
+    return call_result(node, trust_annotation=False) == "value"
 
 
 def _strip_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
@@ -658,10 +953,14 @@ def _assertion_strength(test: ast.expr) -> str:
     return "weak"
 
 
-def test_facts(node: FunctionNode) -> tuple[int, list[str], int, int]:
+def test_facts(
+    node: FunctionNode, helper_assertions: Mapping[int, tuple[int, int, int]] | None = None
+) -> tuple[int, list[str], int, int]:
     """(meaningful assertions, skip / xfail markers, exact assertions, weak assertions).
 
     A skip in the body that only runs inside an `if` is marked as `if: pytest.skip`.
+    Optional helper facts replace the name-based assertion heuristic at a known call
+    site. Only WC403's one-hop comparison supplies these facts; parsing is unchanged.
     """
     skips = []
     for deco in node.decorator_list:
@@ -694,6 +993,12 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str], int, int]:
             if name in ("unittest.SkipTest", "SkipTest"):
                 skips.append(prefix + name)
         elif isinstance(sub, ast.Call):
+            if helper_assertions is not None and id(sub) in helper_assertions:
+                count, strong, weak_count = helper_assertions[id(sub)]
+                asserts += count
+                exact += strong
+                weak += weak_count
+                continue
             name = dotted(sub.func)
             last = name.rsplit(".", 1)[-1]
             if last in ("skip", "skipTest", "xfail"):
@@ -707,6 +1012,40 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str], int, int]:
         elif isinstance(sub, ast.withitem):
             pass
     return asserts, skips, exact, weak
+
+
+def parametrize_missing_names(node: FunctionNode, decorators: list[ast.expr]) -> list[str]:
+    """Literal parametrized names missing from a test's declared arguments."""
+    names = set()
+    for deco in decorators:
+        if not isinstance(deco, ast.Call) or dotted(deco.func) != "pytest.mark.parametrize":
+            return []  # unknown decorators may change the signature
+        if any(isinstance(arg, ast.Starred) for arg in deco.args):
+            return []
+        if any(kw.arg is None for kw in deco.keywords):
+            return []
+        keywords = {kw.arg: kw.value for kw in deco.keywords}
+        indirect = keywords.get("indirect", deco.args[2] if len(deco.args) > 2 else None)
+        if indirect is not None and not (isinstance(indirect, ast.Constant) and indirect.value is False):
+            return []  # indirect fixture resolution is not known here
+        argnames = deco.args[0] if deco.args else keywords.get("argnames")
+        values = deco.args[1] if len(deco.args) > 1 else keywords.get("argvalues")
+        if not isinstance(values, (ast.List, ast.Tuple)) or any(isinstance(v, ast.Starred) for v in values.elts):
+            return []
+        if isinstance(argnames, ast.Constant) and isinstance(argnames.value, str):
+            current = [name.strip() for name in argnames.value.split(",") if name.strip()]
+        elif isinstance(argnames, (ast.List, ast.Tuple)) and all(
+            isinstance(item, ast.Constant) and isinstance(item.value, str) for item in argnames.elts
+        ):
+            current = [item.value for item in argnames.elts]
+        else:
+            return []
+        if not current or any(not name.isidentifier() for name in current):
+            return []
+        names.update(current)
+    args = node.args
+    declared = {arg.arg for arg in args.posonlyargs + args.args + args.kwonlyargs}
+    return sorted(names - declared)
 
 
 def param_cases(decorators: list[ast.expr]) -> int:
@@ -1161,6 +1500,7 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
     after_kw_only_marker = False
     candidates: dict[str, set[str]] = {}  # attribute -> types of the values assigned to it
     declared: dict[str, set[str]] = {}  # attribute -> annotated types (class body or `self.x: T`)
+    prop_returns: dict[str, set[str]] = {}  # property getter -> annotated return types
 
     for stmt in node.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1186,12 +1526,30 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
                 info.read_only.add(stmt.name)
             elif not decos & {f"{stmt.name}.getter", f"{stmt.name}.deleter"}:
                 info.read_only.discard(stmt.name)  # a setter, or a new definition of the name
+            is_prop_getter = (
+                not isinstance(stmt, ast.AsyncFunctionDef)
+                and len(stmt.decorator_list) == 1
+                and (
+                    decos <= {"property", "cached_property", "functools.cached_property"}
+                    or decos == {f"{stmt.name}.getter"}
+                )
+            )
+            is_prop_accessor = len(stmt.decorator_list) == 1 and decos <= {
+                f"{stmt.name}.setter",
+                f"{stmt.name}.deleter",
+            }
+            if is_prop_getter:
+                prop_returns.setdefault(stmt.name, set()).add(annotation_type(stmt.returns))
+            elif not is_prop_accessor:
+                # Any non-setter/deleter definition (async property, wrapped property, plain method) drops the type.
+                prop_returns.pop(stmt.name, None)
             _collect_self_stores(stmt, info, candidates, declared)
         elif isinstance(stmt, ast.Assign):
             for t in stmt.targets:
                 for n in ast.walk(t):
                     if isinstance(n, ast.Name):
                         info.class_attrs.add(n.id)
+                        prop_returns.pop(n.id, None)
                         if n.id == "__slots__":
                             info.instance_attrs.update(_string_elts(stmt.value))
             # `x = attr.ib()` is a field even without an annotation
@@ -1206,6 +1564,7 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
             info.class_attrs.add(name)
+            prop_returns.pop(name, None)
             ann = dotted(stmt.annotation.value) if isinstance(stmt.annotation, ast.Subscript) else ""
             if ann in ("ClassVar", "typing.ClassVar"):
                 pass
@@ -1218,18 +1577,28 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
             declared.setdefault(name, set()).add(annotation_type(stmt.annotation))
         elif isinstance(stmt, ast.ClassDef):
             info.class_attrs.add(stmt.name)
+            prop_returns.pop(stmt.name, None)
         elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
             for alias in stmt.names:
-                info.class_attrs.add((alias.asname or alias.name).split(".")[0])
+                bound_name = (alias.asname or alias.name).split(".")[0]
+                info.class_attrs.add(bound_name)
+                prop_returns.pop(bound_name, None)
         else:
             for n in ast.walk(stmt):
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                     info.class_attrs.add(n.id)
+                    prop_returns.pop(n.id, None)
                 elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     info.read_only.discard(n.name)  # under `if` or `try`, this may be the setter
+                    prop_returns.pop(n.name, None)
+                elif isinstance(n, ast.ClassDef):
+                    prop_returns.pop(n.name, None)
     if "__getattr__" in info.methods or "__getattribute__" in info.methods:
         info.dynamic = True
     info.attr_types = attribute_types(declared, candidates)
+    info.property_types = {
+        name: next(iter(types)) for name, types in prop_returns.items() if len(types) == 1 and next(iter(types))
+    }
     return info
 
 
@@ -1353,12 +1722,18 @@ def _collect_self_stores(
                 declared.setdefault(t.attr, set()).add(annotation_type(sub.annotation))
 
 
-def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str = "") -> dict[str, str]:
+def local_types(
+    func: FunctionNode | None,
+    body: list[ast.stmt],
+    self_type: str = "",
+    containers: set[str] = frozenset(),
+    rebound: set[str] = frozenset(),
+) -> dict[str, str]:
     """Receiver types for names bound in one scope. "" marks a name whose type is unknown.
 
-    A name gets a type only when every binding in the scope agrees: an annotation, or
-    an assignment from a class call. Anything else (loops, tuple unpacking, other calls)
-    makes it unknown, so the checks stay silent about it.
+    A name gets a type only when every binding in the scope agrees: an annotation, an
+    assignment from a class call, or a `for` loop over an annotated container. Anything
+    else (other loops, tuple unpacking, other calls) makes it unknown, so the checks stay silent about it.
     """
     seen: dict[str, set[str]] = {}
 
@@ -1366,6 +1741,7 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
         seen.setdefault(name, set()).add(typ)
 
     param_types: dict[str, str] = {}
+    item_types: dict[str, str] = {}  # name of an annotated container -> class of its items
     if func is not None:
         params = func.args.posonlyargs + func.args.args
         decos = {dotted(d) for d in func.decorator_list}
@@ -1375,9 +1751,24 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
             else:
                 param_types[a.arg] = annotation_type(a.annotation)
                 bind(a.arg, param_types[a.arg])
+                item_types[a.arg] = item_type(a.annotation, containers)
         for extra in (func.args.vararg, func.args.kwarg):
             if extra is not None:
                 bind(extra.arg, "")
+    # A container keeps its item type only when nothing in the scope binds its name again.
+    stores = Counter(n.id for n in _walk_own(body) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load))
+    stores.update(filter(None, map(_pattern_and_handler_names, _walk_own(body))))
+    item_types = {name: typ for name, typ in item_types.items() if not stores[name]}
+    for node in _walk_own(body):
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and stores[node.target.id] == 1:
+            item_types[node.target.id] = item_type(node.annotation, containers)
+    # `global` / `nonlocal` lets another function put a different container under the name.
+    item_types = {name: typ for name, typ in item_types.items() if typ and name not in rebound}
+    loop_types = {
+        id(node.target): item_types.get(node.iter.id, "")
+        for node in _walk_own(body)
+        if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and isinstance(node.iter, ast.Name)
+    }
     for node in _walk_own(body):
         if isinstance(node, ast.Assign):
             # A bare alias (`x = dep`) stays unknown: `dep` may be rebound before it.
@@ -1394,7 +1785,7 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
             for n in ast.walk(node.target):
                 if isinstance(n, ast.Name):
-                    bind(n.id, "")
+                    bind(n.id, loop_types.get(id(n), ""))
         elif isinstance(node, ast.withitem) and node.optional_vars is not None:
             for n in ast.walk(node.optional_vars):
                 if isinstance(n, ast.Name):
@@ -1405,6 +1796,11 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
             bind(node.target.id, "")
         elif isinstance(node, ast.ExceptHandler) and node.name:
             bind(node.name, "")
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            if node.name:
+                bind(node.name, "")
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bind(node.rest, "")
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 bind((alias.asname or alias.name).split(".")[0], "")
@@ -1668,7 +2064,13 @@ def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
     out: set[tuple[str, str]] = set()
     for nodes_root in nodes:
         for node in ast.walk(nodes_root):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or len(node.args) < 2:
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id == "isinstance" and node.args and (recv := dotted(node.args[0])):
+                out.add((recv, "__getitem__"))  # `isinstance(x, dict)` narrows what `x[k]` sees
+                out.add((recv, "__iter__"))  # and what `for x in y` sees
+                out.add((recv, "__len__"))  # and what `len(x)` sees
+            if len(node.args) < 2:
                 continue
             if node.func.id == "hasattr" or (node.func.id == "getattr" and len(node.args) >= 3):
                 attr = node.args[1]
@@ -1729,6 +2131,318 @@ def catches_attribute_error(node: ast.Try) -> bool:
 
 _EXPECTS_RE = re.compile(r"suppress$|raises$|assertRaises")
 _CALL_ERRORS = {"TypeError", "Exception", "BaseException"}
+_FILE_ERRORS = {"FileNotFoundError", "OSError", "IOError"}
+_FILE_ERROR_QUALIFIED = _FILE_ERRORS | {f"builtins.{name}" for name in _FILE_ERRORS}
+_BROAD_FILE_ERRORS = _FILE_ERRORS | {"Exception", "BaseException"}
+_BROAD_FILE_ERROR_QUALIFIED = _BROAD_FILE_ERRORS | {f"builtins.{name}" for name in _BROAD_FILE_ERRORS}
+_PATH_QUALIFIED_CTORS = {
+    "pathlib.Path",
+    "pathlib.PosixPath",
+    "pathlib.WindowsPath",
+}
+_UNITTEST_ASSERT_RAISES = {"assertRaises", "assertRaisesRegex", "assertRaisesRegexp"}
+_OPEN_QUALIFIED_FUNCS = {"builtins.open", "io.open", "codecs.open"}
+_OPEN_FUNCS = {"open"} | _OPEN_QUALIFIED_FUNCS
+_EXISTS_FUNCS = {
+    "os.path.exists",
+    "os.path.isfile",
+    "os.access",
+}
+_EXISTS_METHODS = {"exists", "is_file"}
+_TERMINATING_CALLS = {
+    "sys.exit",
+    "os._exit",
+    "exit",
+    "quit",
+    "builtins.exit",
+    "builtins.quit",
+    "pytest.skip",
+    "pytest.fail",
+    "pytest.exit",
+}
+
+
+def is_absolute_data_path(path: str) -> bool:
+    return posixpath.isabs(path) or ntpath.isabs(path)
+
+
+def normalise_data_path(raw: str) -> str:
+    """Normalize a literal repo-relative file path without turning absolute paths into relative ones."""
+    path = raw.replace("\\", "/")
+    norm = posixpath.normpath(path)
+    if path.startswith("/"):
+        return "/" + norm.lstrip("/")
+    return "" if norm == "." else norm
+
+
+def _names_file_error(node: ast.expr | None, names: Container[str] = _FILE_ERROR_QUALIFIED) -> bool:
+    """True only for known built-in exception names in `names` (not `my_mod.OSError`)."""
+    elts = node.elts if isinstance(node, ast.Tuple) else [node]
+    return any(dotted(e) in names for e in elts if e is not None)
+
+
+def terminates_scope(stmt: ast.stmt) -> bool:
+    """Explicit control-flow termination that cannot fall through to following statements."""
+    if isinstance(stmt, (ast.Raise, ast.Return)):
+        return True
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and dotted(stmt.value.func) in _TERMINATING_CALLS
+    )
+
+
+def _is_read_mode(mode_node: ast.expr | None) -> bool:
+    if mode_node is None:
+        return True
+    if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
+        return False
+    mode = mode_node.value
+    return bool(mode) and not any(c in mode for c in "wax") and ("r" in mode or "U" in mode)
+
+
+def _is_write_mode(mode_node: ast.expr | None) -> bool:
+    if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
+        return False
+    mode = mode_node.value
+    return bool(mode) and any(c in mode for c in "wax") and "r" not in mode
+
+
+def _is_repo_path_literal(node: ast.expr | None) -> ast.Constant | None:
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and len(node.value) <= 300
+        and ("/" in node.value or "\\" in node.value)
+        and "://" not in node.value
+    ):
+        return node
+    return None
+
+
+def _imported_dotted(callee: str, imports: list[ImportRef] | tuple[ImportRef, ...]) -> str:
+    """Resolve `callee` using unique top-level non-star imports, or return `""` if unresolved."""
+    if not callee or not imports:
+        return ""
+    aliases = _module_import_aliases(list(imports))
+    parts = callee.split(".")
+    for i in range(len(parts), 0, -1):
+        prefix = ".".join(parts[:i])
+        if prefix in aliases:
+            target = aliases[prefix]
+            rest = ".".join(parts[i:])
+            return f"{target}.{rest}" if rest else target
+    return ""
+
+
+def _resolve_open_callee(
+    callee: str,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None,
+    shadowed: Container[str],
+) -> str:
+    """Return canonical open callee (`open`, `builtins.open`, `io.open`, `codecs.open`) or `""`."""
+    if not callee:
+        return ""
+    head = callee.partition(".")[0]
+    if head in shadowed:
+        return ""
+    if imports is None:
+        return callee if callee in _OPEN_FUNCS else ""
+    resolved = _imported_dotted(callee, imports)
+    if resolved:
+        return resolved if resolved in _OPEN_QUALIFIED_FUNCS else ""
+    if callee == "open" and not any(not imp.in_function and not imp.is_star and imp.alias == "open" for imp in imports):
+        return "open"
+    return ""
+
+
+def _resolve_exists_callee(
+    callee: str,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None,
+    shadowed: Container[str],
+) -> str:
+    """Return canonical existence check callee (`os.path.exists`, `os.path.isfile`, `os.access`) or `""`."""
+    if not callee:
+        return ""
+    head = callee.partition(".")[0]
+    if head in shadowed:
+        return ""
+    if imports is None:
+        return callee if callee in _EXISTS_FUNCS else ""
+    resolved = _imported_dotted(callee, imports)
+    return resolved if resolved in _EXISTS_FUNCS else ""
+
+
+def _path_ctor_literal(
+    node: ast.expr,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> ast.Constant | None:
+    """The string literal of `pathlib.Path("a/b")` (or an unshadowed import alias) with one literal arg."""
+    if not isinstance(node, ast.Call) or len(node.args) != 1 or node.keywords:
+        return None
+    callee = dotted(node.func)
+    if not callee:
+        return None
+    head = callee.partition(".")[0]
+    if head in shadowed:
+        return None
+    if imports is None:
+        if callee not in _PATH_QUALIFIED_CTORS:
+            return None
+    elif _imported_dotted(callee, imports) not in _PATH_QUALIFIED_CTORS:
+        return None
+    return _is_repo_path_literal(node.args[0])
+
+
+def _open_or_path_literal(
+    node: ast.Call,
+    path_methods: tuple[str, str],
+    mode_ok,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> ast.Constant | None:
+    if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+        return None
+    func = node.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Call):
+        target = _path_ctor_literal(func.value, imports=imports, shadowed=shadowed)
+        if target is not None:
+            if func.attr in path_methods:
+                return target
+            if func.attr == "open":
+                kw = {k.arg: k.value for k in node.keywords}
+                mode_node = node.args[0] if node.args else kw.get("mode")
+                return target if mode_ok(mode_node) else None
+    callee = _resolve_open_callee(dotted(func), imports, shadowed)
+    if callee:
+        kw = {k.arg: k.value for k in node.keywords}
+        file_node = node.args[0] if node.args else kw.get("filename" if callee == "codecs.open" else "file")
+        target = _is_repo_path_literal(file_node)
+        if target is None:
+            return None
+        mode_node = node.args[1] if len(node.args) >= 2 else kw.get("mode")
+        return target if mode_ok(mode_node) else None
+    return None
+
+
+def read_path_literal(
+    node: ast.Call,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> ast.Constant | None:
+    """The literal path with a slash going straight into a read (`open`, `read_text`, `read_bytes`)."""
+    return _open_or_path_literal(node, ("read_text", "read_bytes"), _is_read_mode, imports, shadowed)
+
+
+def write_path_literal(
+    node: ast.Call,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> ast.Constant | None:
+    """The literal path with a slash created or written (`open(..., 'w'|'a'|'x')`, `write_text`, `write_bytes`)."""
+    return _open_or_path_literal(node, ("write_text", "write_bytes"), _is_write_mode, imports, shadowed)
+
+
+def is_chdir_call(
+    node: ast.Call,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    """True for `monkeypatch.chdir(...)` or `os.chdir(...)` (or an unshadowed import alias)."""
+    callee = dotted(node.func)
+    if not callee:
+        return False
+    if callee == "monkeypatch.chdir":
+        return True
+    head = callee.partition(".")[0]
+    if head in shadowed:
+        return False
+    if imports is None:
+        return callee == "os.chdir"
+    return _imported_dotted(callee, imports) == "os.chdir"
+
+
+def _existence_call_path(
+    node: ast.expr,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> str:
+    if not isinstance(node, ast.Call):
+        return ""
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr in _EXISTS_METHODS and isinstance(func.value, ast.Call):
+        target = _path_ctor_literal(func.value, imports=imports, shadowed=shadowed)
+        if target is not None:
+            return normalise_data_path(target.value)
+    if node.args and _resolve_exists_callee(dotted(func), imports, shadowed):
+        target = _is_repo_path_literal(node.args[0])
+        if target is not None:
+            return normalise_data_path(target.value)
+    return ""
+
+
+def file_existence_guards(
+    test: ast.expr,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> tuple[set[str], set[str]]:
+    """(paths proven present when `test` is true, paths proven present when `test` is false)."""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        pos, neg = file_existence_guards(test.operand, imports=imports, shadowed=shadowed)
+        return neg, pos
+    if isinstance(test, ast.BoolOp):
+        pos: set[str] = set()
+        neg: set[str] = set()
+        for value in test.values:
+            vp, vn = file_existence_guards(value, imports=imports, shadowed=shadowed)
+            if isinstance(test.op, ast.And):
+                pos |= vp
+            else:
+                neg |= vn
+        return pos, neg
+    path = _existence_call_path(test, imports=imports, shadowed=shadowed)
+    return ({path}, set()) if path else (set(), set())
+
+
+def catches_file_error(node: ast.Try) -> bool:
+    """A `try` whose handlers catch FileNotFoundError, OSError, IOError, Exception, BaseException, or bare `except:`."""
+    return any(h.type is None or _names_file_error(h.type, _BROAD_FILE_ERROR_QUALIFIED) for h in node.handlers)
+
+
+def _is_contextlib_suppress(
+    callee: str,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None,
+    shadowed: Container[str],
+) -> bool:
+    if not callee or callee.partition(".")[0] in shadowed:
+        return False
+    if imports is None:
+        return callee == "contextlib.suppress"
+    return _imported_dotted(callee, imports) == "contextlib.suppress"
+
+
+def item_suppresses_file_error(
+    item: ast.withitem,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    """True for `contextlib.suppress(FileNotFoundError | OSError | IOError)` (or unshadowed import alias)."""
+    call = item.context_expr
+    return (
+        isinstance(call, ast.Call)
+        and _is_contextlib_suppress(dotted(call.func), imports, shadowed)
+        and any(_names_file_error(arg) for arg in call.args)
+    )
+
+
+def suppresses_file_error(
+    node: ast.With | ast.AsyncWith,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    """`with contextlib.suppress(FileNotFoundError):` and friends."""
+    return any(item_suppresses_file_error(item, imports=imports, shadowed=shadowed) for item in node.items)
 
 
 def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
@@ -1744,6 +2458,42 @@ def expects_attribute_error(node: ast.With | ast.AsyncWith) -> bool:
     return _expects_raise(node, {"AttributeError", "Exception", "BaseException"})
 
 
+def _is_file_error_raises_call(
+    call: ast.Call,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    callee = dotted(call.func)
+    head = callee.partition(".")[0] if callee else ""
+    if head and head not in shadowed:
+        if imports is None:
+            if callee == "pytest.raises":
+                return True
+        elif _imported_dotted(callee, imports) == "pytest.raises":
+            return True
+    if isinstance(call.func, ast.Attribute) and call.func.attr in _UNITTEST_ASSERT_RAISES:
+        return isinstance(call.func.value, ast.Name) and call.func.value.id in ("self", "cls")
+    return False
+
+
+def expects_file_error(
+    node: ast.With | ast.AsyncWith,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    """`with pytest.raises(FileNotFoundError):` / `with self.assertRaises*(OSError):`: the file may be missing."""
+    for item in node.items:
+        call = item.context_expr
+        if (
+            isinstance(call, ast.Call)
+            and call.args
+            and _is_file_error_raises_call(call, imports=imports, shadowed=shadowed)
+            and _names_file_error(call.args[0])
+        ):
+            return True
+    return False
+
+
 def _expects_raise(node: ast.With | ast.AsyncWith, errors: set[str]) -> bool:
     for item in node.items:
         call = item.context_expr
@@ -1757,6 +2507,18 @@ def _expects_raise(node: ast.With | ast.AsyncWith, errors: set[str]) -> bool:
         if any(dotted(e).rsplit(".", 1)[-1] in errors for e in elts):
             return True
     return False
+
+
+def is_file_error_assert_raises(node: ast.Call) -> bool:
+    """`self.assertRaises*(FileNotFoundError | OSError, fn, ...)` call form."""
+    if (
+        len(node.args) < 2
+        or not isinstance(node.func, ast.Attribute)
+        or node.func.attr not in _UNITTEST_ASSERT_RAISES
+        or not (isinstance(node.func.value, ast.Name) and node.func.value.id in ("self", "cls"))
+    ):
+        return False
+    return _names_file_error(node.args[0])
 
 
 def patch_target(node: ast.Call, callee: str) -> PatchTarget | None:
@@ -1782,6 +2544,11 @@ def patch_target(node: ast.Call, callee: str) -> PatchTarget | None:
         if create is not None and not (isinstance(create, ast.Constant) and not create.value):
             return None  # create=True or unknown
     target = given.get("target")
+    if setattr_call and isinstance(target, ast.Constant) and isinstance(target.value, str):
+        # `monkeypatch.setattr("app.store.svae", fake)`: the whole dotted name is one string,
+        # like `mock.patch("app.store.svae")`. `raising=False` was handled above.
+        dotted_target = _monkeypatch_target(node)
+        return PatchTarget(dotted_target, target.lineno, is_setattr=True) if dotted_target else None
     if setattr_call or object_call:
         receiver = dotted(target)
         attr = given.get("name" if setattr_call else "attribute")
@@ -1874,6 +2641,44 @@ def pytestmark_skips(body: list[ast.stmt]) -> list[str]:
             if name.rsplit(".", 1)[-1] in SKIP_NAMES:
                 out.append(f"pytestmark: {name}")
     return out
+
+
+SWITCHED_OFF = "__test__ = False"
+SKIPPING_SETUPS = ("setup_method", "setup_class", "setUp", "setUpClass")
+
+
+def class_switch_offs(node: ast.ClassDef) -> list[str]:
+    """Ways to skip every test of a class from its own body: `__test__ = False`, or a setup that always skips."""
+    marks = []
+    collected = True
+    setups = SKIPPING_SETUPS if node.bases else SKIPPING_SETUPS[:2]  # `setUp` only runs in a `TestCase`
+    for stmt in node.body:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            if stmt.value is not None and any(isinstance(t, ast.Name) and t.id == "__test__" for t in targets):
+                collected = not (isinstance(stmt.value, ast.Constant) and stmt.value.value is False)
+        elif (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name in setups
+            and (skip := _always_skips(stmt.body))
+        ):
+            marks.append(f"{stmt.name}: {skip}")
+    return marks if collected else [SWITCHED_OFF, *marks]
+
+
+def _always_skips(body: list[ast.stmt]) -> str:
+    """The skip that a function reaches on every run, or "". Only its own top level, where no condition decides."""
+    for stmt in body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            name = dotted(stmt.value.func)
+            if name in ("pytest.skip", "self.skipTest", "cls.skipTest"):
+                return name
+        elif isinstance(stmt, ast.Raise):
+            name = dotted(stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc)
+            return name if name in ("unittest.SkipTest", "SkipTest", "pytest.skip.Exception") else ""
+        elif not isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Import, ast.ImportFrom)):
+            return ""  # an `if`, a loop, `with`, `try` or `return` may leave before the skip
+    return ""
 
 
 def _module_skip_callee(stmt: ast.stmt) -> str:

@@ -41,6 +41,44 @@ def _pay(extra: str) -> dict:
 
 # WC401 ------------------------------------------------------------------------------
 @pytest.mark.parametrize(
+    "metadata",
+    ["down_revision = None", 'down_revision: tuple[str, str] = ("left", "right")'],
+)
+def test_wc401_allows_empty_alembic_hooks(repo, metadata):
+    repo.write({"revisions/merge.py": f"{metadata}\n\ndef upgrade():\n    pass\n\ndef downgrade():\n    pass\n"})
+    # Check both a fresh parse and the cached module facts.
+    assert not findings_for(repo.check(use_cache=True), "WC401")
+    assert not findings_for(repo.check(use_cache=True), "WC401")
+
+
+@pytest.mark.parametrize("metadata", ["", "down_revision: str\n", "from app.pay import down_revision\n"])
+def test_wc401_reports_empty_upgrade_without_revision_assignment(repo, metadata):
+    repo.write({"app/maintenance.py": f"{metadata}\ndef upgrade():\n    pass\n"})
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "upgrade" and f.severity.value == "warning"
+
+
+def test_wc401_reports_other_stubs_in_an_alembic_revision(repo):
+    repo.write(
+        {
+            "migrations/versions/revision.py": """\
+                down_revision = "previous"
+
+                def upgrade():
+                    raise NotImplementedError
+
+                def downgrade():
+                    pass
+
+                def helper():
+                    pass
+                """
+        }
+    )
+    assert {f.symbol for f in findings_for(repo.check(), "WC401")} == {"upgrade", "helper"}
+
+
+@pytest.mark.parametrize(
     "body, severity",
     [
         ("raise NotImplementedError", "error"),
@@ -66,6 +104,50 @@ def test_wc401_placeholder_bodies(repo, body, severity):
         assert "not an exception" in f.hint and "TypeError" in f.hint
     elif body.startswith("raise NotImplementedError"):
         assert "`raise NotImplementedError`" in f.message
+
+
+@pytest.mark.parametrize(
+    "import_line, guard",
+    [
+        ("from typing import TYPE_CHECKING", "TYPE_CHECKING"),
+        ("import typing", "typing.TYPE_CHECKING"),
+    ],
+)
+def test_wc401_silent_for_type_checking_stub(repo, import_line, guard):
+    repo.write(
+        _pay(
+            f"""
+            {import_line}
+
+            def make_helper():
+                return charge
+
+            if {guard}:
+                def helper(a: int) -> int: ...
+            else:
+                helper = make_helper()
+            """
+        )
+    )
+    for _ in range(2):  # the second run reads the cache
+        assert not findings_for(repo.check(use_cache=True), "WC401")
+
+
+def test_wc401_reports_pass_in_type_checking_else(repo):
+    repo.write(
+        _pay(
+            """
+            from typing import TYPE_CHECKING
+
+            if TYPE_CHECKING:
+                def helper(a: int) -> int: ...
+            else:
+                def helper(a: int) -> int: pass
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert "helper" in f.message and "`pass`" in f.message
 
 
 def test_wc401_silent_for_normal_messages_and_http_501(repo):
@@ -161,6 +243,268 @@ def test_wc401_silent_for_abstract_protocol_base_and_noop(repo):
         )
     )
     assert not findings_for(repo.check(), "WC401")
+
+
+def test_wc401_silent_for_empty_override_of_concrete_method(repo):
+    repo.write(
+        _pay(
+            """
+            class Loud:
+                def log(self, message):
+                    print(message)
+
+
+            class Quiet(Loud):
+                def log(self, message):
+                    pass
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC401")
+
+
+@pytest.mark.parametrize("body", ["pass", "...", "raise NotImplementedError"])
+def test_wc401_empty_override_of_placeholder_stays_silent(repo, body):
+    repo.write(
+        _pay(
+            f"""
+            class Parent:
+                def log(self, message):
+                    {body}
+
+
+            class Child(Parent):
+                def log(self, message):
+                    pass
+            """
+        )
+    )
+    assert all(f.symbol != "Child.log" for f in findings_for(repo.check(), "WC401"))
+
+
+@pytest.mark.parametrize("body, count", [("...", 0), ("print(message)", 1)])
+def test_wc401_empty_override_of_abstract_method_with_a_body_is_reported(repo, body, count):
+    repo.write(
+        _pay(
+            f"""
+            from abc import ABC, abstractmethod
+
+
+            class Parent(ABC):
+                @abstractmethod
+                def log(self, message):
+                    {body}
+
+
+            class Child(Parent):
+                def log(self, message):
+                    pass
+            """
+        )
+    )
+    assert [f.symbol for f in findings_for(repo.check(), "WC401")] == ["Child.log"] * count
+
+
+@pytest.mark.parametrize(
+    "import_line, decorator",
+    [
+        ("from abc import abstractmethod as abstract", "abstract"),
+        ("import abc as a", "a.abstractmethod"),
+    ],
+)
+def test_wc401_empty_override_of_aliased_abstract_method_is_reported(repo, import_line, decorator):
+    repo.write(
+        _pay(
+            f"""
+            from abc import ABC
+            {import_line}
+
+            class Parent(ABC):
+                @{decorator}
+                def log(self, message):
+                    print(message)
+
+            class Child(Parent):
+                def log(self, message):
+                    pass
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Child.log"
+
+
+@pytest.mark.parametrize(
+    "abstract_decorator, decorator, args",
+    [
+        ("abc.abstractclassmethod", "classmethod", "cls, message"),
+        ("abc.abstractstaticmethod", "staticmethod", "message"),
+    ],
+)
+def test_wc401_empty_override_of_legacy_abstract_method_is_reported(repo, abstract_decorator, decorator, args):
+    repo.write(
+        _pay(
+            f"""
+            import abc
+
+
+            class Parent(abc.ABC):
+                @{abstract_decorator}
+                def log({args}):
+                    print(message)
+
+
+            class Child(Parent):
+                @{decorator}
+                def log({args}):
+                    pass
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Child.log"
+    assert f.severity.value == "warning"
+
+
+@pytest.mark.parametrize(
+    "import_line, base, method, args",
+    [
+        ("from http.server import BaseHTTPRequestHandler", "BaseHTTPRequestHandler", "log_message", "self, *args"),
+        ("from http.server import BaseHTTPRequestHandler as Handler", "Handler", "log_message", "self, *args"),
+        ("import cmd", "cmd.Cmd", "emptyline", "self"),
+    ],
+)
+def test_wc401_silent_for_standard_library_empty_override(repo, import_line, base, method, args):
+    repo.write(
+        _pay(
+            f"""
+            {import_line}
+
+
+            class Quiet({base}):
+                def {method}({args}):
+                    pass
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC401")
+
+
+@pytest.mark.parametrize(
+    "bases, reported",
+    [
+        ("Parent, cmd.Cmd", True),
+        ("cmd.Cmd, Parent", False),
+    ],
+)
+def test_wc401_empty_override_respects_base_order(repo, bases, reported):
+    repo.write(
+        _pay(
+            f"""
+            import abc
+            import cmd
+
+
+            class Parent:
+                @abc.abstractmethod
+                def emptyline(self):
+                    print(1)
+
+
+            class Child({bases}):
+                def emptyline(self):
+                    pass
+            """
+        )
+    )
+    findings = findings_for(repo.check(), "WC401")
+    if reported:
+        (f,) = findings
+        assert f.symbol == "Child.emptyline"
+    else:
+        assert not findings
+
+
+def test_wc401_empty_override_name_alone_is_not_enough(repo):
+    repo.write(
+        _pay(
+            """
+            class Logger:
+                def log_message(self, *args):
+                    pass
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Logger.log_message"
+
+
+def test_wc401_empty_override_exemption_does_not_hide_not_implemented(repo):
+    repo.write(
+        _pay(
+            """
+            class Parent:
+                def log(self, message):
+                    print(message)
+
+
+            class Child(Parent):
+                def log(self, message):
+                    raise NotImplementedError
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Child.log"
+    assert f.severity.value == "error"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "# TODO: implement logging\n                    pass",
+        "pass  # TODO: implement logging",
+    ],
+)
+def test_wc401_empty_override_with_todo_is_reported(repo, body):
+    repo.write(
+        _pay(
+            f"""
+            class Parent:
+                def log(self, message):
+                    print(message)
+
+
+            class Child(Parent):
+                def log(self, message):
+                    {body}
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Child.log"
+    assert f.severity.value == "error"
+    assert "TODO" in f.message
+
+
+@pytest.mark.parametrize("name", ["NullLogger", "NoopLogger", "DummyLogger", "FakeClient", "HTTPStub"])
+def test_wc401_silent_for_class_that_is_empty_on_purpose(repo, name):
+    repo.write(_pay(f"class {name}:\n    def info(self, *args):\n        pass\n"))
+    assert not findings_for(repo.check(), "WC401")
+
+
+@pytest.mark.parametrize(
+    "name, body, severity",
+    [
+        ("Nullable", "pass", "warning"),
+        ("FakeClient", "raise NotImplementedError", "error"),
+        ("FakeClient", "pass  # TODO: send the message", "error"),
+    ],
+)
+def test_wc401_class_name_does_not_hide_other_stubs(repo, name, body, severity):
+    repo.write(_pay(f"class {name}:\n    def info(self, *args):\n        {body}\n"))
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == f"{name}.info" and f.severity.value == severity
 
 
 def test_wc401_silent_for_aliased_abc_and_protocol(repo):
@@ -983,6 +1327,141 @@ def test_wc403_assertions_removed(repo):
     assert "2 -> 0" in f.message and f.severity.value == "error"
 
 
+_HELPER_PATH = "tests/test_pay.py"
+_TWO_CHECKS = "    assert charge(n) == n * 100\n    assert charge(0) == 0\n"
+_INLINE_CHECKS = "    assert charge(1) == 100\n    assert charge(0) == 0\n"
+
+
+def _helper_refactor(repo, helper, body):
+    text = dedent(BASE[_HELPER_PATH]).replace(_INLINE_CHECKS, body)
+    repo.write({_HELPER_PATH: text + "\n\n" + helper})
+    return findings_for(repo.check(), "WC403")
+
+
+def test_wc403_assertions_extracted_into_same_file_helper(repo):
+    assert not _helper_refactor(repo, "def check(n):\n" + _TWO_CHECKS, "    check(1)\n")
+
+
+def test_wc403_partial_extraction_preserves_inline_assertion(repo):
+    assert not _helper_refactor(
+        repo, "def check(n):\n    assert charge(n) == n * 100\n", "    check(1)\n    assert charge(0) == 0\n"
+    )
+
+
+def test_wc403_multiple_direct_helper_calls(repo):
+    assert not _helper_refactor(
+        repo, "def check(n):\n    assert charge(n) == n * 100\n", "    check(1)\n    check(0)\n"
+    )
+
+
+@pytest.mark.parametrize("name", ["check", "assert_charge"])
+def test_wc403_helper_with_no_assertions_does_not_hide_loss(repo, name):
+    (hit,) = _helper_refactor(repo, f"def {name}(n):\n    charge(n)\n", f"    {name}(1)\n")
+    assert "2 -> 0" in hit.message and hit.severity.value == "error"
+
+
+def test_wc403_assert_named_helper_is_not_double_counted(repo):
+    (hit,) = _helper_refactor(
+        repo, "def assert_charge(n):\n    assert charge(n) == n * 100\n", "    assert_charge(1)\n"
+    )
+    assert "2 -> 1" in hit.message and hit.severity.value == "warning"
+
+
+def test_wc403_helper_assertion_loss_in_existing_call(repo):
+    assert not _helper_refactor(repo, "def check(n):\n" + _TWO_CHECKS, "    check(1)\n")
+    repo.commit()
+    text = (repo.root / _HELPER_PATH).read_text()
+    repo.write({_HELPER_PATH: text.replace(_TWO_CHECKS, "    charge(n)\n")})
+    (hit,) = findings_for(repo.check(), "WC403")
+    assert hit.symbol == "test_charge" and "2 -> 0" in hit.message
+
+
+def test_wc403_inlining_existing_helper_assertions_stays_silent(repo):
+    assert not _helper_refactor(repo, "def check(n):\n" + _TWO_CHECKS, "    check(1)\n")
+    repo.commit()
+    repo.write({_HELPER_PATH: BASE[_HELPER_PATH]})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "helper, body",
+    [
+        ("def check(n):\n    charge(n)\n", "    check(1)\n"),
+        ("def check(n):\n    assert True\n", "    check(1)\n"),
+        ("def check(n):\n    return\n" + _TWO_CHECKS, "    check(1)\n"),
+        (
+            "def check(n):\n    try:\n        assert charge(n) == n * 100\n    except AssertionError:\n        pass\n",
+            "    check(1)\n",
+        ),
+        ("def check(n):\n" + _TWO_CHECKS, "    check\n"),
+        ("def check(n):\n" + _TWO_CHECKS, "    return\n    check(1)\n"),
+        ("def check(n):\n" + _TWO_CHECKS, "    if False:\n        check(1)\n"),
+        ("def assert_charge(n):\n" + _TWO_CHECKS, "    False and assert_charge(1)\n"),
+        ("def check(n):\n" + _TWO_CHECKS, "    check(1) if False else None\n"),
+        ("def check(n):\n" + _TWO_CHECKS, "    value: check(1)\n"),
+        ("def check(n):\n" + _TWO_CHECKS, "    try:\n        check(1)\n    except AssertionError:\n        pass\n"),
+        ("def check(n):\n" + _TWO_CHECKS, "    check = charge\n    check(1)\n"),
+        ("def check(n):\n" + _TWO_CHECKS, "    global check\n    check = charge\n    check(1)\n"),
+        ("def check(n):\n" + _TWO_CHECKS + "\ncheck = charge\n", "    check(1)\n"),
+        ("def check(n):\n" + _TWO_CHECKS + "\nfrom app.pay import charge as check\n", "    check(1)\n"),
+        ("def check(n):\n" + _TWO_CHECKS, "    def dormant():\n        check(1)\n"),
+        ("def check(n):\n" + _TWO_CHECKS, "    (check(1) for check in [charge])\n"),
+        ("async def check(n):\n" + _TWO_CHECKS, "    check(1)\n"),
+        ("def check(n):\n" + _TWO_CHECKS + "    yield n\n", "    check(1)\n"),
+    ],
+)
+def test_wc403_nonexecuted_or_unresolved_helper_does_not_get_credit(repo, helper, body):
+    (hit,) = _helper_refactor(repo, helper, body)
+    assert "2 -> 0" in hit.message and hit.severity.value == "error"
+
+
+def test_wc403_imported_helper_not_followed(repo):
+    repo.write({"tests/conftest.py": "from app.pay import charge\n\ndef check(n):\n" + _TWO_CHECKS})
+    text = dedent(BASE[_HELPER_PATH]).replace(_INLINE_CHECKS, "    check(1)\n")
+    repo.write({_HELPER_PATH: "from .conftest import check\n" + text})
+    (hit,) = findings_for(repo.check(), "WC403")
+    assert "2 -> 0" in hit.message
+
+
+def test_wc403_awaited_same_file_helper(repo):
+    text = dedent(BASE[_HELPER_PATH]).replace("def test_charge():", "async def test_charge():")
+    repo.write({_HELPER_PATH: text}).commit()
+    repo.write(
+        {_HELPER_PATH: text.replace(_INLINE_CHECKS, "    await check(1)\n") + "\nasync def check(n):\n" + _TWO_CHECKS}
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_helper_called_by_test_method(repo):
+    path = "tests/test_class.py"
+    text = "from app.pay import charge\n\nclass TestPay:\n    def test_charge(self):\n        assert charge(1) == 100\n"
+    repo.write({path: text}).commit()
+    repo.write(
+        {
+            path: text.replace("        assert charge(1) == 100\n", "        check(1)\n")
+            + "\ndef check(n):\n    assert charge(n) == 100\n"
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_still_flags_weaker_assertions_in_helper(repo):
+    (hit,) = _helper_refactor(
+        repo, "def check(n):\n    assert charge(n)\n    assert charge(0) is not None\n", "    check(1)\n"
+    )
+    assert "became weaker" in hit.message and hit.severity.value == "warning"
+
+
+def test_wc403_same_file_helpers_use_staged_source(repo):
+    text = dedent(BASE[_HELPER_PATH]).replace(_INLINE_CHECKS, "    check(1)\n")
+    repo.write({_HELPER_PATH: text + "\ndef check(n):\n" + _TWO_CHECKS})
+    repo.git("add", _HELPER_PATH)
+    repo.write({_HELPER_PATH: text + "\ndef check(n):\n    charge(n)\n"})
+    assert not findings_for(repo.check(staged=True), "WC403")
+    (hit,) = findings_for(repo.check(), "WC403")
+    assert "2 -> 0" in hit.message
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -1417,6 +1896,105 @@ def test_class_pytestmark_skip_weakens_its_tests(tmp_path):
     assert [f.symbol for f in hits] == ["TestMore.test_x"]
 
 
+def _class_tests(*extra: str, name: str = "TestMore", body: str = "assert charge(2)") -> dict:
+    """`tests/test_pay.py` with a class of two tests, and `extra` lines at the top of the class."""
+    lines = [f"class {name}:", *(f"    {line}" for text in extra for line in text.splitlines()), ""]
+    lines += ["    def test_x(self):", f"        {body}", "", "    def test_y(self):", "        assert charge(3)"]
+    return {
+        "tests/test_pay.py": dedent(BASE["tests/test_pay.py"]) + "\n\nimport unittest\n\n\n" + "\n".join(lines) + "\n"
+    }
+
+
+_SKIPPING_SETUP = "def setup_method(self):\n    self.n = 1\n    pytest.skip('later')"
+
+
+@pytest.mark.parametrize(
+    "name, switch, shown",
+    [
+        ("TestMore", "__test__ = False", "__test__ = False"),
+        ("TestMore", "__test__: bool = False", "__test__ = False"),
+        ("TestMore", _SKIPPING_SETUP, "setup_method: pytest.skip"),
+        ("TestMore", "@classmethod\ndef setup_class(cls):\n    pytest.skip('later')", "setup_class: pytest.skip"),
+        ("More(unittest.TestCase)", "def setUp(self):\n    self.skipTest('later')", "setUp: self.skipTest"),
+        (
+            "More(unittest.TestCase)",
+            "@classmethod\ndef setUpClass(cls):\n    raise unittest.SkipTest('later')",
+            "setUpClass: unittest.SkipTest",
+        ),
+    ],
+)
+def test_wc403_test_class_switched_off(tmp_path, name, switch, shown):
+    repo = Repo(tmp_path).write(BASE).write(_class_tests(name=name)).commit()
+    repo.write(_class_tests(switch, name=name))
+    hits = findings_for(repo.check(), "WC403")
+    owner = name.split("(")[0]
+    assert [f.symbol for f in hits] == [f"{owner}.test_x", f"{owner}.test_y"]
+    assert all(f.severity == "error" and f"now skipped ({shown})" in f.message for f in hits)
+
+
+@pytest.mark.parametrize(
+    "name, line",
+    [
+        ("TestMore", "__test__ = True"),
+        ("TestMore", "__test__ = False\n__test__ = True"),
+        ("TestMore", "__test__ = hasattr(unittest, 'mock')"),
+        ("TestMore", "other = False"),
+        ("TestMore", "def setup_method(self):\n    self.n = 1"),
+        ("TestMore", "def setup_method(self):\n    if not charge(1):\n        pytest.skip('no card')"),
+        ("TestMore", "def setup_method(self):\n    if charge(1):\n        return\n    pytest.skip('no card')"),
+        ("TestMore", "def setup_method(self):\n    def later():\n        pytest.skip('no')\n    self.later = later"),
+        ("TestMore", "def setUp(self):\n    pytest.skip('pytest does not call this')"),
+        ("TestMore", "def helper(self):\n    pytest.skip('later')"),
+        ("Helper", "__test__ = False"),  # pytest never collected it
+    ],
+)
+def test_wc403_silent_for_a_test_class_that_still_runs(tmp_path, name, line):
+    repo = Repo(tmp_path).write(BASE).write(_class_tests(name=name)).commit()
+    repo.write(_class_tests(line, name=name))
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ("__test__ = False", "__test__ = False\nlimit = 3"),
+        (_SKIPPING_SETUP, _SKIPPING_SETUP + "\n    self.m = 2"),
+        ("__test__ = False", _SKIPPING_SETUP),
+        ("pytestmark = pytest.mark.skip", "__test__ = False"),
+    ],
+)
+def test_wc403_silent_for_a_test_class_that_was_already_off(tmp_path, before, after):
+    repo = Repo(tmp_path).write(BASE).write(_class_tests(before)).commit()
+    repo.write(_class_tests(after))
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_a_skip_that_moves_from_the_test_to_the_setup_is_not_new(tmp_path):
+    repo = Repo(tmp_path).write(BASE).write(_class_tests(body="pytest.skip('later')")).commit()
+    repo.write(_class_tests(_SKIPPING_SETUP))
+    assert [f.symbol for f in findings_for(repo.check(), "WC403")] == ["TestMore.test_y"]
+
+
+@pytest.mark.parametrize("folder", ["tests", "my-tests"])
+def test_wc403_silent_for_a_base_class_whose_subclasses_run_the_tests(tmp_path, folder):
+    path = f"{folder}/test_pay.py"
+    repo = Repo(tmp_path).write(BASE).write({path: _class_tests()["tests/test_pay.py"]}).commit()
+    text = _class_tests("__test__ = False")["tests/test_pay.py"]
+    repo.write({path: text + "\n\nclass TestCard(TestMore):\n    __test__ = True\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_silent_for_a_base_class_that_another_file_runs(tmp_path):
+    repo = Repo(tmp_path).write(BASE).write({"tests/__init__.py": ""}).write(_class_tests()).commit()
+    repo.write(_class_tests("__test__ = False"))
+    repo.write(
+        {
+            "tests/test_card.py": "from tests.test_pay import TestMore\n\n\nclass TestCard(TestMore):\n    __test__ = True\n"
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
 def _store_repo(tmp_path) -> Repo:
     return (
         Repo(tmp_path)
@@ -1743,6 +2321,8 @@ def _workflow(step: str) -> dict:
         "      - run: pytest || true",
         "      - run: pytest || exit 0",
         "      - run: pytest ; true",
+        "      - run: pytest; exit 0",
+        '      - run: pytest || echo "some tests failed"',
         "      - run: python -m pytest -q || :",
         "      - run: |\n          ruff check .\n          pytest -q || true",
         "      - run: pytest\n        continue-on-error: true",
@@ -1762,6 +2342,9 @@ def test_wc403_masked_test_step_is_reported(repo, step):
     [
         "      - run: pytest",
         "      - run: pytest -q && echo done",
+        '      - run: pytest || echo "some tests failed"; exit 1',
+        "      - run: pytest; exit 1",
+        '      - run: pytest || echo "failed=1" >> $GITHUB_OUTPUT',  # a later step can read it
         "      - run: ruff check . || true",
         "      - run: docker rm -f test-db || true",
         "      - run: pkill -f pytest || true",
@@ -1795,6 +2378,57 @@ def test_wc403_continue_on_error_is_judged_by_its_own_step(repo):
 def test_wc403_unchanged_workflow_line_is_not_reported(repo):
     repo.write(_workflow("      - run: pytest")).commit()
     repo.write(_workflow("      - run: pytest\n        timeout-minutes: 10"))
+    assert findings_for(repo.check(), "WC403") == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "test:\n  script: pytest\n  allow_failure: true\n",
+        "test:\n  script:\n    - ruff check .\n    - pytest\n  allow_failure: true\n",
+        "test:\n  allow_failure: true\n  script: pytest\n",
+        "test:\n  script: pytest || true\n",
+        "test:\n  script:\n    - pytest -q || true\n",
+        "test:\n  script: python -m pytest || :\n",
+    ],
+)
+def test_wc403_gitlab_ci_masked_test_job_is_reported(repo, content):
+    repo.write({".gitlab-ci.yml": content})
+    found = findings_for(repo.check(), "WC403")
+    assert [(f.path, f.severity) for f in found] == [(".gitlab-ci.yml", "warning")]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "lint:\n  script: ruff check .\n  allow_failure: true\n",
+        "test:\n  script: pytest\nlint:\n  script: ruff check .\n  allow_failure: true\n",
+        "test:\n  script: pytest\n  allow_failure: false\n",
+        "test:\n  script: pytest\n  allow_failure:\n    exit_codes: 137\n",
+        "test:\n  script: pytest\n  allow_failure: true  # wirecheck: ignore[WC403]\n",
+        "cleanup:\n  script: docker rm -f test-db || true\n",
+        "notify:\n  script: echo hi\n  needs:\n    - pytest\n  allow_failure: true\n",
+        "deploy:\n  script: deploy.sh\n  tags:\n    - pytest\n  allow_failure: true\n",
+        'test:\n  script: pytest\n  rules:\n    - if: $CI_PIPELINE_SOURCE == "merge_request_event"\n      allow_failure: true\n',
+    ],
+)
+def test_wc403_gitlab_ci_near_miss_is_quiet(repo, content):
+    repo.write({".gitlab-ci.yml": content})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_gitlab_ci_new_allow_failure_on_existing_job_is_reported(repo):
+    base = "test:\n  script: pytest\n"
+    repo.write({".gitlab-ci.yml": base}).commit()
+    repo.write({".gitlab-ci.yml": base + "  allow_failure: true\n"})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1 and "allow_failure" in found[0].message
+
+
+def test_wc403_gitlab_ci_existing_allow_failure_is_quiet(repo):
+    base = "test:\n  script: pytest\n  allow_failure: true\n"
+    repo.write({".gitlab-ci.yml": base}).commit()
+    repo.write({".gitlab-ci.yml": base + "lint:\n  script: ruff check .\n"})
     assert findings_for(repo.check(), "WC403") == []
 
 
@@ -2194,6 +2828,64 @@ def test_wc403_recipe_inline_comment_is_quiet(repo, path):
 
 
 @pytest.mark.parametrize(
+    ("before", "after", "line"),
+    [
+        (
+            "[testenv]\ncommands = pytest\n",
+            "[testenv]\ncommands = - pytest\n",
+            2,
+        ),
+        (
+            "[testenv]\ncommands = pytest\n",
+            "[testenv]\ncommands = -pytest\n",
+            2,
+        ),
+        (
+            "[testenv]\ncommands =\n    ruff check .\n    pytest\n",
+            "[testenv]\ncommands =\n    ruff check .\n    - pytest\n",
+            4,
+        ),
+        (
+            "[testenv]\ncommands = pytest\n",
+            "[testenv]\ncommands = pytest\nignore_outcome = true\n",
+            3,
+        ),
+        (
+            "[testenv]\ncommands = pytest\n\n[testenv:py312]\n",
+            "[testenv]\ncommands = pytest\n\n[testenv:py312]\nignore_outcome = true\n",
+            5,
+        ),
+    ],
+)
+def test_wc403_masked_tox_is_reported(repo, before, after, line):
+    repo.write({"tox.ini": before}).commit()
+    repo.write({"tox.ini": after})
+
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.path == "tox.ini"
+    assert f.line == line
+    assert f.severity == "warning"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[testenv]\ncommands = pytest\n",
+        "[testenv]\ncommands = pytest -q\n",
+        "[testenv]\ncommands = - ruff check .\n",
+        "[testenv:lint]\ncommands = ruff check .\nignore_outcome = true\n",
+        "[testenv]\ncommands = pytest\nignore_outcome = false\n",
+        "[testenv]\ncommands = pytest  # - pytest\n",
+        "[testenv]\ncommands =\n    # - pytest\n    pytest\n",
+        "[testenv]\ncommands = - pytest  # wirecheck: ignore[WC403]\n",
+    ],
+)
+def test_wc403_ordinary_tox_is_quiet(repo, content):
+    repo.write({"tox.ini": content})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+@pytest.mark.parametrize(
     ("old_paths", "new_paths", "test_file", "expected"),
     [
         ('["custom_tests"]', '["custom_tests/unit"]', "custom_tests/integration/test_api.py", True),
@@ -2241,6 +2933,110 @@ def test_wc403_testpaths_globs_and_subprojects(repo, folder, old_paths, new_path
     ).commit()
     repo.write({f"{folder}pyproject.toml": settings.format(new_paths)})
     assert bool(findings_for(repo.check(), "WC403")) == expected
+
+
+def test_wc403_coverage_fail_under_lowered_pyproject(repo):
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 90\n"}).commit()
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 40\n"})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1
+    assert found[0].severity.value == "warning"
+    assert "90" in found[0].message and "40" in found[0].message
+
+
+def test_wc403_coverage_fail_under_removed_and_raised(repo):
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 90\n"}).commit()
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nshow_missing = true\n"})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1
+    assert "90" in found[0].message and "removed" in found[0].message
+
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 95\n"})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_coverage_fail_under_coveragerc_and_setup_cfg(repo):
+    repo.write(
+        {
+            ".coveragerc": "[report]\nfail_under = 85\n",
+            "setup.cfg": "[coverage:report]\nfail_under = 80\n",
+        }
+    ).commit()
+    repo.write(
+        {
+            ".coveragerc": "[report]\nfail_under = 50\n",
+            "setup.cfg": "[coverage:report]\nfail_under = 70\n",
+        }
+    )
+    found = findings_for(repo.check(), "WC403")
+    assert {f.path for f in found} == {".coveragerc", "setup.cfg"}
+
+
+def test_wc403_cov_fail_under_in_pytest_addopts(repo):
+    repo.write({"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "--cov=app --cov-fail-under=90"\n'}).commit()
+    repo.write({"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "--cov=app --cov-fail-under=60"\n'})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1
+    assert "90" in found[0].message and "60" in found[0].message
+
+
+@pytest.mark.parametrize(
+    ("source", "before", "target", "after"),
+    [
+        (".coveragerc", "[report]\nfail_under = 90\n", "pyproject.toml", "[tool.coverage.report]\nfail_under = 90\n"),
+        ("setup.cfg", "[coverage:report]\nfail_under = 90\n", ".coveragerc", "[report]\nfail_under = 95\n"),
+        (
+            "pytest.ini",
+            "[pytest]\naddopts = --cov-fail-under=90\n",
+            ".github/workflows/check.yml",
+            "steps:\n  - run: pytest --cov-fail-under=90\n",
+        ),
+        (
+            "setup.cfg",
+            "[tool:pytest]\naddopts = --cov-fail-under 90\n",
+            "setup.cfg",
+            "[coverage:report]\nfail_under = 90\n",
+        ),
+    ],
+)
+def test_wc403_coverage_moved(repo, source, before, target, after):
+    repo.write({source: before}).commit()
+    repo.delete(source).write({target: after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_deleted_coverage_file(repo):
+    repo.write({".coveragerc": "[report]\nfail_under = 90\n"}).commit()
+    repo.delete(".coveragerc")
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1
+    assert "removed" in found[0].message
+
+
+def test_wc403_deleted_subproject(repo):
+    repo.write({"pkg/pyproject.toml": "[tool.coverage.report]\nfail_under = 90\n", "pkg/app.py": "x = 1\n"}).commit()
+    repo.delete("pkg/pyproject.toml", "pkg/app.py")
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_coverage_uses_staged_replacement(repo):
+    repo.write({".coveragerc": "[report]\nfail_under = 90\n"}).commit()
+    repo.delete(".coveragerc").write({"pytest.ini": "[pytest]\naddopts = --cov-fail-under 90\n"})
+    repo.git("add", "-A")
+    repo.write({"pytest.ini": "[pytest]\naddopts = --cov-fail-under 40\n"})
+    assert not findings_for(repo.check(staged=True), "WC403")
+    assert len(findings_for(repo.check(), "WC403")) == 1
+
+
+def test_wc403_coverage_unchanged_workflow(repo):
+    repo.write(
+        {
+            ".coveragerc": "[report]\nfail_under = 90\n",
+            ".github/workflows/check.yaml": "steps:\n  - run: python -m pytest --cov-fail-under 90\n",
+        }
+    ).commit()
+    repo.delete(".coveragerc")
+    assert not findings_for(repo.check(), "WC403")
 
 
 # WC403: the last CI test step was removed ----------------------------------------------
@@ -2428,3 +3224,494 @@ def test_wc403_a_build_tool_with_another_task_is_no_test(repo, command):
     repo.write(_workflow("      - run: pytest")).commit()
     repo.write(_workflow(f"      - run: {command}"))
     assert findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize("setting", ["tool = 3", "[tool]\ncoverage = 3", "[tool.coverage]\nreport = 3"])
+def test_wc403_non_table_coverage_setting(repo, setting):
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 90\n"}).commit()
+    repo.write({"pyproject.toml": setting + "\n"})
+    assert any("coverage limit" in f.message for f in findings_for(repo.check(), "WC403"))
+
+
+@pytest.mark.parametrize(
+    ("path", "command"),
+    [
+        (".github/workflows/test.yml", "steps:\n  - run: coverage report --fail-under=90\n"),
+        (".github/workflows/test.yml", "steps:\n  - run: |\n      pytest --cov=app \\\n        --cov-fail-under=90\n"),
+        ("tox.ini", "[testenv]\ncommands = pytest --cov-fail-under=90\n"),
+        ("Makefile", "test:\n\t@pytest --cov-fail-under=90\n"),
+    ],
+)
+def test_wc403_limit_moved_to_command(repo, path, command):
+    repo.write({".coveragerc": "[report]\nfail_under = 90\n"}).commit()
+    repo.delete(".coveragerc").write({path: command})
+    assert not findings_for(repo.check(), "WC403")
+    repo.write({path: command.replace("90", "89")})
+    assert any("coverage limit" in f.message for f in findings_for(repo.check(), "WC403"))
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        "from tests.helpers import verify\n\n\ndef test_a():\n    verify(1)\n",
+        "def verify(r):\n    assert r == 1\n    more(r)\n\n\ndef more(r):\n    assert r != 2\n\n\ndef test_a():\n    verify(1)\n",
+        "import functools\n\n\n@functools.cache\ndef verify(r):\n    assert r == 1\n    assert r != 2\n\n\ndef test_a():\n    verify(1)\n",
+    ],
+    ids=["imported", "split", "decorated"],
+)
+def test_wc403_a_helper_that_moves_or_is_split_is_no_loss(repo, after):
+    before = "def verify(r):\n    assert r == 1\n    assert r != 2\n\n\ndef test_a():\n    verify(1)\n"
+    repo.write({"tests/test_h.py": before}).commit()
+    repo.write({"tests/test_h.py": after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_asserts_two_helpers_deep_are_not_lost(repo):
+    before = "def test_a():\n    r = 1\n    assert r == 1\n    assert r != 2\n"
+    after = "def inner(r):\n    assert r == 1\n    assert r != 2\n\n\ndef check(r):\n    inner(r)\n\n\ndef test_a():\n    check(1)\n"
+    repo.write({"tests/test_h.py": before}).commit()
+    repo.write({"tests/test_h.py": after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_workflow_loses_automatic_triggers(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("[push, pull_request]", "workflow_dispatch")})
+
+    findings = findings_for(repo.check(), "WC403")
+    assert any("no longer runs" in f.message for f in findings)
+
+
+def test_wc403_workflow_retains_automatic_trigger(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("[push, pull_request]", "pull_request")})
+
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_workflow_already_manual(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("workflow_dispatch", "repository_dispatch")})
+
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_workflow_trigger_formats():
+    from wirecheck.checks.honesty import _workflow_triggers
+
+    cases = [
+        ("on: push", {"push"}),
+        ("on: [push, pull_request]", {"push", "pull_request"}),
+        ("on: workflow_dispatch", {"workflow_dispatch"}),
+        ("on: 'push'", {"push"}),
+        ("on: push # comment", {"push"}),
+        ("on:\n  push:\n  pull_request:", {"push", "pull_request"}),
+        ("on:\n  - push\n  - pull_request", {"push", "pull_request"}),
+        (
+            "on:\n  push:\n    branches:\n      - main",
+            {"push"},
+        ),
+    ]
+
+    for source, expected in cases:
+        assert _workflow_triggers(source) == (1, expected)
+
+
+def test_wc403_workflow_trigger_ambiguous():
+    from wirecheck.checks.honesty import _workflow_triggers
+
+    for source in [
+        "on: *events",
+        "on:\n  - push\n  workflow_dispatch:",
+        "on: &events",
+        "on: [push,",
+        "on: push\non: workflow_dispatch",
+        "on: {push: {}, pull_request: {}}",
+    ]:
+        assert _workflow_triggers(source) is None
+
+
+def test_wc403_workflow_block_trigger_removal(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("  push:\n  pull_request:\n", "")})
+
+    assert any("no longer runs" in f.message for f in findings_for(repo.check(), "WC403"))
+
+
+def test_wc403_workflow_staged_trigger_removal(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("on: push", "on: workflow_dispatch")})
+    repo.git("add", path)
+    repo.write({path: original})
+
+    assert any("no longer runs" in f.message for f in findings_for(repo.check(staged=True), "WC403"))
+
+
+def test_wc403_workflow_without_tests(repo):
+    path = ".github/workflows/build.yml"
+    original = """name: Build
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo building
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("on: push", "on: workflow_dispatch")})
+
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("trigger", "extra", "reported"),
+    [
+        ("workflow_dispatch", {}, True),
+        ("workflow_dispatch", {".github/workflows/lint.yml": ("push", "ruff check")}, True),
+        ("workflow_dispatch", {".github/workflows/nightly.yml": ("workflow_dispatch", "pytest")}, True),
+        ("workflow_dispatch", {".github/workflows/tests.yml": ("push", "pytest")}, False),
+        ("workflow_dispatch", {".gitlab-ci.yml": ("push", "pytest")}, False),
+        ("workflow_call", {}, False),
+        ("merge_group", {}, False),
+        ("pull_request_target", {}, False),
+        ("workflow_run", {}, False),
+    ],
+)
+def test_wc403_removed_trigger_when_something_else_starts_the_tests(tmp_path, trigger, extra, reported):
+    def workflow(on, run):
+        return f"on: {on}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {run}\n"
+
+    path = ".github/workflows/ci.yml"
+    repo = Repo(tmp_path).write({path: workflow("push", "pytest")}).commit("base")
+    repo.write({path: workflow(trigger, "pytest"), **{p: workflow(*args) for p, args in extra.items()}})
+    assert bool(findings_for(repo.check(), "WC403")) is reported
+
+
+def test_wc403_ruff_new_ignored_rule(repo):
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["E501"]\n'}).commit("base")
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["E501", "F821"]\n'})
+    findings = findings_for(repo.check(), "WC403")
+    assert any("F821" in f.message for f in findings)
+
+
+def test_wc403_ruff_resorted_ignore_stays_silent(repo):
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["E501", "F821"]\n'}).commit("base")
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["F821", "E501"]\n'})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_mypy_ignore_errors_true(repo):
+    repo.write({"pyproject.toml": "[tool.mypy]\nstrict = true\n"}).commit("base")
+    repo.write({"pyproject.toml": "[tool.mypy]\nstrict = true\nignore_errors = true\n"})
+    findings = findings_for(repo.check(), "WC403")
+    assert any("ignore_errors" in f.message for f in findings)
+
+
+@pytest.mark.parametrize(
+    "old, new, reported",
+    [
+        # the settings of the issue, in a project that had none
+        ("", '[tool.ruff.lint]\nignore = ["F821"]\n', "F821"),
+        ("[tool.ruff]\n", '[tool.ruff]\nextend-ignore = [\n  "F821",\n]\n', "F821"),
+        ('[tool.ruff.lint]\nselect = ["ALL"]\n', '[tool.ruff.lint]\nselect = ["ALL"]\nignore = ["D"]\n', "D"),
+        ('[tool.ruff.lint]\nignore = ["E501"]\n', '[tool.ruff.lint]\nignore = ["E"]\n', "E"),
+        # moved to the new section, or made narrower
+        ('[tool.ruff]\nignore = ["F821"]\n', '[tool.ruff.lint]\nextend-ignore = ["F821"]\n', None),
+        ('[tool.ruff.lint]\nignore = ["E"]\n', '[tool.ruff.lint]\nignore = ["E501"]\n', None),
+        # the rule did not run before
+        (
+            '[tool.ruff.lint]\nselect = ["E"]\n',
+            '[tool.ruff.lint]\nselect = ["E", "D"]\nignore = ["D203"]\n',
+            None,
+        ),
+        ('[tool.ruff.lint]\nselect = ["E"]\n', '[tool.ruff.lint]\nselect = ["E"]\nignore = ["ERA001"]\n', None),
+        ("", '[tool.ruff.lint]\nselect = ["E", "F"]\nignore = ["E501"]\n', None),
+        ("", '[tool.ruff.lint]\nignore = ["F821"]  # wirecheck: ignore[WC403]\n', None),
+        # one module only, and a value of the wrong type
+        ("", '[[tool.mypy.overrides]]\nmodule = "app.gen"\nignore_errors = true\n', None),
+        ("", '[tool]\nruff = 3\nmypy = "x"\n', None),
+    ],
+)
+def test_wc403_switched_off_linter_settings(repo, old, new, reported):
+    project = '[project]\nname = "x"\nversion = "1"\n'
+    repo.write({"pyproject.toml": project + old}).commit("base")
+    repo.write({"pyproject.toml": project + new})
+    found = findings_for(repo.check(), "WC403")
+    assert [f.symbol for f in found] == ([reported] if reported else [])
+    if reported:
+        assert f'"{reported}"' in (project + new).splitlines()[found[0].line - 1]
+
+
+def test_wc403_linter_settings_read_the_staged_file(repo):
+    project = '[project]\nname = "x"\nversion = "1"\n'
+    repo.write({"pyproject.toml": project}).commit("base")
+    repo.write({"pyproject.toml": project + "[tool.mypy]\nignore_errors = true\n"}).git("add", "-A")
+    repo.write({"pyproject.toml": project})
+    assert len(findings_for(repo.check(staged=True), "WC403")) == 1
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_linter_settings_moved_from_ruff_toml_or_new_project(repo):
+    lint = '[tool.ruff.lint]\nignore = ["F821"]\n'
+    repo.write({"pyproject.toml": "[project]\nname = 'x'\n", "ruff.toml": 'lint.ignore = ["F821"]\n'}).commit("base")
+    repo.delete("ruff.toml")
+    repo.write({"pyproject.toml": "[project]\nname = 'x'\n" + lint, "tools/pyproject.toml": lint})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        ('select = ["F"]\nignore = ["F821"]', ["F821"]),
+        ('ignore = ["D203"]', []),
+    ],
+)
+def test_wc403_ruff_default_selection(repo, config, expected):
+    project = "[project]\nname = 'app'\n"
+    repo.write({"pyproject.toml": project}).commit("base")
+    repo.write({"pyproject.toml": project + "[tool.ruff.lint]\n" + config + "\n"})
+    assert [f.symbol for f in findings_for(repo.check(), "WC403")] == expected
+
+
+def test_wc403_linter_migration_compares_both_tools(repo):
+    project = "[project]\nname = 'app'\n"
+    repo.write({"pyproject.toml": project, "ruff.toml": 'lint.ignore = ["F401"]\n'}).commit("base")
+    repo.delete("ruff.toml")
+    repo.write(
+        {"pyproject.toml": project + '[tool.ruff.lint]\nignore = ["F401", "F821"]\n[tool.mypy]\nignore_errors = true\n'}
+    )
+    assert {f.symbol for f in findings_for(repo.check(), "WC403")} == {"F821", "ignore_errors"}
+
+
+def test_wc403_suppression_belongs_to_the_setting_line(repo):
+    project = "[project]\nname = 'app'\n"
+    repo.write({"pyproject.toml": project}).commit("base")
+    repo.write(
+        {
+            "pyproject.toml": project
+            + """# "F821" ignore_errors = true  # wirecheck: ignore[WC403]
+[tool.ruff.lint]
+ignore = [
+    "F821",
+]
+[tool.mypy]
+ignore_errors = true
+"""
+        }
+    )
+    assert {(f.symbol, f.line) for f in findings_for(repo.check(), "WC403")} == {("F821", 6), ("ignore_errors", 9)}
+
+
+def test_wc403_ruff_existing_config_ignores_deleted_flake8(repo):
+    repo.write(
+        {
+            "pyproject.toml": '[tool.ruff.lint]\nselect = ["F"]\n',
+            ".flake8": "[flake8]\nignore = F821\n",
+        }
+    ).commit("base")
+    (repo.root / ".flake8").unlink()
+    repo.write(
+        {
+            "pyproject.toml": '[tool.ruff.lint]\nselect = ["F"]\nignore = ["F821"]\n',
+        }
+    )
+    findings = [f for f in findings_for(repo.check(), "WC403") if f.severity.value == "warning" and "F821" in f.message]
+    assert len(findings) == 1
+    assert findings[0].line == 3
+
+
+def test_wc401_override_that_lost_its_body_is_reported(tmp_path):
+    before = """
+    class Loud:
+        def log(self, message):
+            print(message)
+
+    class Quiet(Loud):
+        def log(self, message):
+            print(message.lower())
+    """
+    repo = Repo(tmp_path).write({"app.py": before}).commit()
+    repo.write({"app.py": before.replace("print(message.lower())", "pass")})
+    (f,) = findings_for(repo.check(), "WC401")
+    assert "`Quiet.log` lost its implementation" in f.message
+
+
+@pytest.mark.parametrize("names", ['"x,y"', '["x", "y"]', '("x", "y")'])
+def test_wc403_parametrize_names_missing(repo, names):
+    repo.write(
+        {
+            "tests/test_param_names.py": (
+                f"import pytest\n@pytest.mark.parametrize({names}, [(1, 2)])\ndef test_pair(x, z):\n    assert x != z\n"
+            )
+        }
+    )
+    for _ in range(2):
+        (f,) = findings_for(repo.check(use_cache=True), "WC403")
+        assert f.symbol == "test_pair"
+        assert "parametrize" in f.message and "`y`" in f.message
+
+
+@pytest.mark.parametrize(
+    "decorator",
+    [
+        '@pytest.mark.parametrize("x,z", [(1, 2)])',
+        "@pytest.mark.parametrize(NAMES, [(1, 2)])",
+        '@pytest.mark.parametrize("x,y", VALUES)',
+        '@custom\n@pytest.mark.parametrize("x,y", [(1, 2)])',
+    ],
+)
+def test_wc403_parametrize_names_silent(repo, decorator):
+    repo.write(
+        {
+            "tests/test_param_names.py": (
+                "import pytest\n"
+                'NAMES = "x,y"\nVALUES = [(1, 2)]\n'
+                "def custom(func):\n    return func\n"
+                f"{decorator}\n"
+                "def test_pair(x, z):\n    assert x != z\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_parametrize_names_keyword_and_param(repo):
+    repo.write(
+        {
+            "tests/test_param_names.py": (
+                "import pytest\n"
+                '@pytest.mark.parametrize(argnames="x,y", argvalues=[pytest.param(1, 2)])\n'
+                "def test_pair(x, z):\n    assert x != z\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.symbol == "test_pair" and "`y`" in f.message
+
+
+def test_wc403_parametrize_names_indirect_silent(repo):
+    repo.write(
+        {
+            "tests/test_param_names.py": (
+                "import pytest\n"
+                '@pytest.mark.parametrize("x,y", [(1, 2)], indirect=True)\n'
+                "def test_pair(x, z):\n    assert x != z\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_parametrize_names_existing_mismatch_silent(repo):
+    path = "tests/test_param_names.py"
+    source = 'import pytest\n@pytest.mark.parametrize("x,y", [(1, 2)])\ndef test_pair(x, z):\n    assert x != z\n'
+    repo.write({path: source}).commit()
+    repo.write({path: source + "# unrelated change\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_parametrize_names_signature_changed(repo):
+    path = "tests/test_param_names.py"
+    source = 'import pytest\n@pytest.mark.parametrize("x,y", [(1, 2)])\ndef test_pair(x, y):\n    assert x != 0\n'
+    repo.write({path: source}).commit()
+    repo.write({path: source.replace("test_pair(x, y)", "test_pair(x, z)")})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.symbol == "test_pair" and "`y`" in f.message
+
+
+@pytest.mark.parametrize("in_conftest", [False, True])
+def test_wc403_parametrize_names_autouse_fixture(repo, in_conftest):
+    fixture = 'import pytest\n@pytest.fixture(autouse=True, name="y")\ndef implicit_value():\n    return 2\n'
+    test = 'import pytest\n@pytest.mark.parametrize("x,y", [(1, 2)])\ndef test_pair(x):\n    assert x == 1\n'
+    if in_conftest:
+        repo.write({"conftest.py": fixture, "tests/test_param_names.py": test})
+    else:
+        repo.write({"tests/test_param_names.py": fixture + test})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize("decorator, used", [("@pytest.fixture", ", client"), ("@pytest.fixture(autouse=True)", "")])
+@pytest.mark.parametrize("in_conftest", [False, True])
+def test_wc403_parametrize_name_that_a_fixture_takes(repo, decorator, used, in_conftest):
+    fixture = f"import pytest\n{decorator}\ndef client(y):\n    return y\n"
+    test = f'import pytest\n@pytest.mark.parametrize("x,y", [(1, 2)])\ndef test_pair(x{used}):\n    assert x == 1\n'
+    if in_conftest:
+        repo.write({"conftest.py": fixture, "tests/test_param_names.py": test})
+    else:
+        repo.write({"tests/test_param_names.py": fixture + test})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '"""Intentionally empty."""',
+        "pass  # nothing to do",
+        "# no-op\n    pass",
+        '"""Does nothing."""\n    ...',
+    ],
+)
+def test_wc401_allows_a_body_that_says_it_is_empty_on_purpose(repo, body):
+    repo.write(_pay(f"def refund(order):\n    {body}\n"))
+    assert not findings_for(repo.check(), "WC401")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "pass  # TODO: nothing to do yet",
+        "pass  # this is not intentionally empty",
+        '"""Refund the order."""',
+    ],
+)
+def test_wc401_still_reports_unfinished_bodies(repo, body):
+    repo.write(_pay(f"def refund(order):\n    {body}\n"))
+    assert findings_for(repo.check(), "WC401")

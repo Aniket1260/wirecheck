@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 
+from ..gitdiff import PYTHON_SUFFIXES
+from ..index import ProjectIndex
 from ..model import Finding, Module, Severity, Symbol
 from . import CheckContext, finding, location
 
@@ -59,7 +63,11 @@ def _has_external_base(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
 def _reference_kind(ctx: CheckContext, m: Module, sym: Symbol) -> str:
     """'none', 'tests' (only tests use it) or 'code'."""
     idx = ctx.index
-    if (m.dunder_all and sym.name in m.dunder_all) or idx.config_mentions(m.name, sym.name):
+    if (
+        (m.dunder_all and sym.name in m.dunder_all)
+        or idx.config_mentions(m.name, sym.name)
+        or sym.name in idx.template_refs
+    ):
         return "code"
     users = set(idx.referencing_modules(sym.name))
     for other in idx.modules.values():  # `from m import name as alias` uses it under another name
@@ -107,24 +115,47 @@ def _missed_hub(ctx: CheckContext, m: Module):
     if hub is None or m.name in _imports_of(ctx.index.modules.get(hub.hub_module)):
         return None
     idx = ctx.index
-    if any(i in idx.modules and not idx.modules[i].is_test for i in idx.importers_of(m.name)):
+    if _application_imports(idx, idx.importers_of(m.name)):
         return None  # used directly by other code: a helper, not a plugin
     return hub
 
 
 _KNOWN_ROUTER_CONSTRUCTORS = frozenset(
-    {"Flask", "FastAPI", "APIRouter", "Blueprint", "Sanic", "Quart", "Bottle", "Router"}
+    {"Flask", "FastAPI", "APIRouter", "Blueprint", "Sanic", "Quart", "Bottle", "Router", "Starlette"}
 )
+# These try their routes in order and take the first one that fits. Flask and others sort theirs.
+_FIRST_MATCH_PACKAGES = frozenset({"fastapi", "starlette"})
+_FIRST_MATCH_CONSTRUCTORS = frozenset({"FastAPI", "APIRouter", "Starlette", "Router"})
 _KNOWN_ROUTER_NAMES = frozenset({"app", "router", "bp", "blueprint", "api"})
 _HTTP_DECORATOR_METHODS = frozenset({"get", "post", "put", "delete", "patch", "options", "head", "route"})
+# FastAPI keywords that describe the operation or its response. They do not
+# change which request matches the route, so duplicates still count.
+_IGNORED_ROUTE_KEYWORDS = frozenset(
+    {
+        "tags",
+        "response_model",
+        "status_code",
+        "summary",
+        "description",
+        "name",
+        "dependencies",
+        "deprecated",
+        "include_in_schema",
+    }
+)
 
 
 def _extract_route_methods(method: str, keywords: list[object]) -> frozenset[str] | None:
     """Return normalized HTTP methods for a route decorator, or None if uncomparable."""
     import ast
 
+    methods: frozenset[str] | None = None
     for kw in keywords:
+        if kw.arg in _IGNORED_ROUTE_KEYWORDS:
+            continue
         if kw.arg != "methods":
+            # Anything else (Flask host/subdomain/defaults/websocket, an
+            # unknown keyword, **kwargs) may change matching: stay silent.
             return None
         if not isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
             return None
@@ -133,7 +164,11 @@ def _extract_route_methods(method: str, keywords: list[object]) -> frozenset[str
             if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str):
                 return None
             items.append(elt.value.upper())
-        return frozenset(items) if items else None
+        if not items:
+            return None
+        methods = frozenset(items)
+    if methods is not None:
+        return methods
     if method == "route":
         return frozenset({"GET"})
     return frozenset({method.upper()})
@@ -153,14 +188,95 @@ def _assigned_router_kind(node: object) -> str | None:
     return None
 
 
+def _route_decorator(stmt: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[ast.Call, str, str] | None:
+    """(decorator, object, path) when the function's only decorator looks like a route."""
+    if len(stmt.decorator_list) != 1:
+        return None
+    dec = stmt.decorator_list[0]
+    if (
+        isinstance(dec, ast.Call)
+        and isinstance(dec.func, ast.Attribute)
+        and dec.func.attr in _HTTP_DECORATOR_METHODS
+        and dec.args
+        and isinstance(dec.args[0], ast.Constant)
+        and isinstance(dec.args[0].value, str)
+    ):
+        return dec, ast.unparse(dec.func.value), dec.args[0].value
+    return None
+
+
+def _takes_first_match(m: Module, node: object) -> bool:
+    """Whether `node` creates a FastAPI or Starlette router, going by the imports of `m`."""
+    if not isinstance(node, ast.Call) or any(kw.arg in (None, "route_class") for kw in node.keywords):
+        return False  # a custom route class can match in its own way
+    base, _, name = ast.unparse(node.func).rpartition(".")
+    for imp in m.imports:
+        if imp.module.split(".")[0] not in _FIRST_MATCH_PACKAGES:
+            continue
+        if base:
+            if name in _FIRST_MATCH_CONSTRUCTORS and base in (imp.alias, imp.module):
+                return True
+        elif name == imp.alias and imp.name in _FIRST_MATCH_CONSTRUCTORS:
+            return True
+    return False
+
+
+_PATH_PARAM_RE = re.compile(r"\{[a-zA-Z_][a-zA-Z0-9_]*(?::([a-zA-Z_][a-zA-Z0-9_]*))?\}")
+_PART_PARAM_RE = re.compile(r"\{:(\w+)\}")
+# What each parameter type of Starlette matches (starlette.convertors).
+_PARAM_TYPES = {
+    "str": r"[^/]+",
+    "int": r"[0-9]+",
+    "float": r"[0-9]+(\.[0-9]+)?",
+    "uuid": r"[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}",
+    "path": r".*",
+}
+
+
+def _path_parts(path: str) -> list[str]:
+    """The parts of a route path, with `{:type}` for each parameter: its name does not matter."""
+    return _PATH_PARAM_RE.sub(lambda p: f"{{:{p[1] or 'str'}}}", path).split("/")
+
+
+def _part_fits(earlier: str, later: str) -> bool:
+    """Whether the part `earlier` matches everything that the part `later` matches, as far as we can know."""
+    if earlier == later:
+        return True
+    later_types = set(_PART_PARAM_RE.findall(later))
+    if not later_types:
+        # re.split gives text, type, text, type, ..., text
+        pieces = _PART_PARAM_RE.split(earlier)
+        if any(t not in _PARAM_TYPES for t in pieces[1::2]):
+            return False  # a type that the project registered itself
+        regex = "".join(_PARAM_TYPES[p] if i % 2 else re.escape(p) for i, p in enumerate(pieces))
+        return re.fullmatch(regex, later) is not None
+    if earlier == "{:str}":
+        return later_types <= {"str", "int", "float", "uuid"}  # these never match a slash
+    return earlier == "{:float}" and later == "{:int}"
+
+
+def _path_fits(earlier: str, later: str) -> bool:
+    """Whether the route path `earlier` matches every URL that `later` matches."""
+    first, second = _path_parts(earlier), _path_parts(later)
+    if first[-1] == "{:path}":  # takes the rest of the URL, whatever it is
+        first.pop()
+        if len(second) <= len(first):
+            return False
+        second = second[: len(first)]
+    return len(first) == len(second) and all(map(_part_fits, first, second))
+
+
 def _scan_module_duplicate_routes(ctx: CheckContext, m: Module, tree: object) -> list[Finding]:
-    """Scan one module AST for duplicate route decorators."""
+    """Scan one module AST for duplicate route decorators, and for routes that an earlier one hides."""
     import ast
 
     assert isinstance(tree, ast.Module)
     seen: dict[tuple[tuple[str, ...], str, int, str], list[tuple[frozenset[str], int, str]]] = {}
     obj_gen: dict[tuple[tuple[str, ...], str], int] = {}
     known_routers: dict[tuple[tuple[str, ...], str], bool] = {}
+    first_match: dict[tuple[tuple[str, ...], str], bool] = {}
+    # Every route of an object so far, in order: (methods, path, line, handler).
+    ordered: dict[tuple[tuple[str, ...], str, int], list[tuple[frozenset[str], str, int, str]]] = {}
     yield_findings: list[Finding] = []
 
     def visit_stmts(stmts: list[ast.stmt], scope: tuple[str, ...], in_branch: bool) -> None:
@@ -174,6 +290,7 @@ def _scan_module_duplicate_routes(ctx: CheckContext, m: Module, tree: object) ->
                         obj_gen[key] = obj_gen.get(key, 0) + 1
                         ctor = _assigned_router_kind(val) if val is not None else None
                         known_routers[key] = ctor in _KNOWN_ROUTER_CONSTRUCTORS
+                        first_match[key] = _takes_first_match(m, val)
             elif isinstance(stmt, (ast.If, ast.Try)):
                 if isinstance(stmt, ast.If):
                     visit_stmts(stmt.body, scope, True)
@@ -187,48 +304,204 @@ def _scan_module_duplicate_routes(ctx: CheckContext, m: Module, tree: object) ->
             elif isinstance(stmt, ast.ClassDef):
                 visit_stmts(stmt.body, (*scope, f"class:{stmt.name}:{stmt.lineno}"), False)
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if not in_branch and len(stmt.decorator_list) == 1:
-                    dec = stmt.decorator_list[0]
-                    if (
-                        isinstance(dec, ast.Call)
-                        and isinstance(dec.func, ast.Attribute)
-                        and dec.func.attr in _HTTP_DECORATOR_METHODS
-                        and dec.args
-                        and isinstance(dec.args[0], ast.Constant)
-                        and isinstance(dec.args[0].value, str)
-                    ):
-                        obj = ast.unparse(dec.func.value)
-                        obj_key = (scope, obj)
-                        is_router = known_routers.get(obj_key, obj in _KNOWN_ROUTER_NAMES)
-                        methods = _extract_route_methods(dec.func.attr, dec.keywords)
-                        if is_router and methods is not None:
-                            gen = obj_gen.get(obj_key, 0)
-                            route_key = (scope, obj, gen, dec.args[0].value)
-                            entries = seen.setdefault(route_key, [])
-                            for prev_methods, first_line, first_name in entries:
-                                if methods & prev_methods:
-                                    if ctx.is_new_line(m, dec.lineno) or ctx.is_new_line(m, first_line):
-                                        yield_findings.append(
-                                            finding(
-                                                "WC303",
-                                                Severity.ERROR,
-                                                m,
-                                                dec.lineno,
-                                                f"route `@{obj}.{dec.func.attr}({dec.args[0].value!r})` on `{stmt.name}` duplicates `{first_name}` (line {first_line})",
-                                                f"Use a distinct path or method, or remove the duplicate handler `{stmt.name}`.",
-                                                f"{m.name}.{stmt.name}",
-                                            )
+                route = None if in_branch else _route_decorator(stmt)
+                if route is not None:
+                    dec, obj, route_path = route
+                    obj_key = (scope, obj)
+                    is_router = known_routers.get(obj_key, obj in _KNOWN_ROUTER_NAMES)
+                    methods = _extract_route_methods(dec.func.attr, dec.keywords)
+                    if is_router and methods is not None:
+                        gen = obj_gen.get(obj_key, 0)
+                        route_key = (scope, obj, gen, route_path)
+                        entries = seen.setdefault(route_key, [])
+                        for prev_methods, first_line, first_name in entries:
+                            if methods & prev_methods:
+                                if ctx.is_new_line(m, dec.lineno) or ctx.is_new_line(m, first_line):
+                                    yield_findings.append(
+                                        finding(
+                                            "WC303",
+                                            Severity.ERROR,
+                                            m,
+                                            dec.lineno,
+                                            f"route `@{obj}.{dec.func.attr}({route_path!r})` on `{stmt.name}` duplicates `{first_name}` (line {first_line})",
+                                            f"Use a distinct path or method, or remove the duplicate handler `{stmt.name}`.",
+                                            f"{m.name}.{stmt.name}",
                                         )
-                                    break
-                            entries.append((methods, dec.lineno, stmt.name))
+                                    )
+                                break
+                        else:
+                            if first_match.get(obj_key):
+                                earlier = ordered.get((scope, obj, gen), [])
+                                hidden = _hidden_route(ctx, m, earlier, methods, dec, stmt.name)
+                                if hidden is not None:
+                                    yield_findings.append(hidden)
+                        entries.append((methods, dec.lineno, stmt.name))
+                        ordered.setdefault((scope, obj, gen), []).append((methods, route_path, dec.lineno, stmt.name))
                 visit_stmts(stmt.body, (*scope, f"fn:{stmt.name}:{stmt.lineno}"), False)
 
     visit_stmts(tree.body, (), False)
     return yield_findings
 
 
+@dataclass(frozen=True)
+class _SharedRoute:
+    """A module-level route on a router that the module imports from another project module."""
+
+    router: tuple[str, str]  # (defining module, name there)
+    methods: frozenset[str]
+    path: str
+    module: Module
+    line: int
+    handler: str
+    written: str  # the decorator, as it is in the file
+
+
+def _top_level_bindings(tree: ast.Module, name: str) -> int:
+    """How often module-level code, including its blocks, binds `name`."""
+    count = 0
+    stack: list[ast.AST] = list(tree.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            count += node.name == name
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            count += sum((a.asname or a.name.split(".")[0]) == name for a in node.names)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            count += node.id == name
+        stack.extend(ast.iter_child_nodes(node))
+    return count
+
+
+def _parse_module(ctx: CheckContext, path: str) -> ast.Module | None:
+    try:
+        return ast.parse((ctx.index.root / path).read_text(encoding="utf-8"), filename=path)
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
+def _is_router_in(tree: ast.Module, name: str) -> bool:
+    """Whether the module binds `name` once, to a new router object."""
+    if _top_level_bindings(tree, name) != 1:
+        return False
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            if any(isinstance(t, ast.Name) and t.id == name for t in targets):
+                return _assigned_router_kind(stmt.value) in _KNOWN_ROUTER_CONSTRUCTORS
+    return False
+
+
+def _shared_routes(ctx: CheckContext, m: Module, routers: set[tuple[str, str]]) -> Iterator[_SharedRoute]:
+    """The routes `m` declares on any of `routers`, imported with `from module import name`."""
+    local = {
+        imp.alias: (imp.module, imp.name)
+        for imp in m.imports
+        if (imp.module, imp.name) in routers and not (imp.in_try or imp.in_function or imp.type_checking or imp.in_main)
+    }
+    if not local or (tree := _parse_module(ctx, m.path)) is None:
+        return
+    local = {alias: router for alias, router in local.items() if _top_level_bindings(tree, alias) == 1}
+    for stmt in tree.body:
+        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        route = _route_decorator(stmt)
+        if route is None or route[1] not in local:
+            continue
+        dec, obj, path = route
+        methods = _extract_route_methods(dec.func.attr, dec.keywords)
+        if methods is not None:
+            written = f"@{obj}.{dec.func.attr}({path!r})"
+            yield _SharedRoute(local[obj], methods, path, m, dec.lineno, stmt.name, written)
+
+
+def _duplicate_routes_across_files(ctx: CheckContext) -> Iterator[Finding]:
+    """WC303: the same method and path declared in two files on one imported router object."""
+    changed = [
+        m for path in ctx.changes.changed_files if (m := ctx.index.by_path.get(path)) is not None and not m.is_test
+    ]
+    routers: set[tuple[str, str]] = set()
+    for source, name in sorted({(i.module, i.name) for m in changed for i in m.imports if i.name}):
+        defining = ctx.index.modules.get(source)
+        if defining is None or name not in defining.top_bound_lines:
+            continue
+        tree = _parse_module(ctx, defining.path)
+        if tree is not None and _is_router_in(tree, name):
+            routers.add((source, name))
+    if not routers:
+        return
+    new = [r for m in changed for r in _shared_routes(ctx, m, routers) if ctx.is_new_line(m, r.line)]
+    if not new:
+        return
+    every = [
+        r
+        for m in sorted(ctx.index.modules.values(), key=lambda m: m.path)
+        if not m.is_test
+        for r in _shared_routes(ctx, m, {n.router for n in new})
+    ]
+    for route in new:
+        for other in every:
+            if (
+                other.module.path == route.module.path
+                or (other.router, other.path) != (route.router, route.path)
+                or not (other.methods & route.methods)
+            ):
+                continue
+            # When both are new, report the pair once: on the later file.
+            if ctx.is_new_line(other.module, other.line) and other.module.path > route.module.path:
+                continue
+            source, name = route.router
+            yield finding(
+                "WC303",
+                Severity.ERROR,
+                route.module,
+                route.line,
+                f"route `{route.written}` on `{route.handler}` duplicates `{other.handler}` "
+                f"({other.module.path}:{other.line}): both register on `{name}` from `{source}`, "
+                "so the order of the imports decides which one answers",
+                f"Use a distinct path or method, or remove `{route.handler}` ({route.module.path}:{route.line}) "
+                f"or `{other.handler}` ({other.module.path}:{other.line}).",
+                f"{route.module.name}.{route.handler}",
+            )
+            break
+
+
+def _hidden_route(
+    ctx: CheckContext,
+    m: Module,
+    earlier: list[tuple[frozenset[str], str, int, str]],
+    methods: frozenset[str],
+    dec: ast.Call,
+    handler: str,
+) -> Finding | None:
+    """The finding for a route that no request reaches, because one of the `earlier` routes takes them all."""
+    path = dec.args[0].value
+    for first_methods, first_path, first_line, first_handler in earlier:
+        if not (methods <= first_methods and _path_fits(first_path, path)):
+            continue
+        if not (ctx.is_new_line(m, dec.lineno) or ctx.is_new_line(m, first_line)):
+            return None
+        if first_methods <= methods and _path_fits(path, first_path):
+            hint = f"Both match the same requests: use a distinct path or method, or remove `{handler}` or `{first_handler}`."
+        else:
+            hint = (
+                f"Move `{handler}` above `{first_handler}` ({m.path}:{first_line}): the first route that fits is used."
+            )
+        return finding(
+            "WC303",
+            Severity.WARNING,
+            m,
+            dec.lineno,
+            f"route `@{ast.unparse(dec.func)}({path!r})` on `{handler}` is never reached: "
+            f"`{first_path}` on `{first_handler}` (line {first_line}) comes first and takes its requests",
+            hint,
+            f"{m.name}.{handler}",
+        )
+    return None
+
+
 def _duplicate_routes(ctx: CheckContext) -> Iterator[Finding]:
-    """WC303: a new route with the same method and path as another on the same object."""
+    """WC303: a new route that an earlier one on the same object duplicates or hides."""
     import ast
 
     for path in ctx.changes.changed_files:
@@ -245,6 +518,7 @@ def _duplicate_routes(ctx: CheckContext) -> Iterator[Finding]:
 def missed_registrations(ctx: CheckContext) -> Iterator[Finding]:
     """WC303: a new module missing from the hub that registers all its siblings, or duplicate routes."""
     yield from _duplicate_routes(ctx)
+    yield from _duplicate_routes_across_files(ctx)
     for m in _new_library_modules(ctx):
         hub = _missed_hub(ctx, m)
         if hub is None:
@@ -262,13 +536,18 @@ def missed_registrations(ctx: CheckContext) -> Iterator[Finding]:
         )
 
 
+def _application_imports(idx: ProjectIndex, importers: set[str]) -> bool:
+    """Whether code other than tests is among the importers: a module, or a script such as `gui.pyw`."""
+    return any((mod := idx.resolve(name)) is not None and not mod.is_test for name in importers)
+
+
 def _unwired_kind(ctx: CheckContext, m: Module) -> str:
     """'none' (nothing imports it), 'tests' (only tests do) or '' (wired or unknowable)."""
     idx = ctx.index
     if idx.config_mentions(m.name) or _dynamic_discovery_near(ctx, m):
         return ""
     importers = idx.importers_of(m.name)
-    if any(i in idx.modules and not idx.modules[i].is_test for i in importers):
+    if _application_imports(idx, importers):
         return ""
     return "tests" if importers else "none"
 
@@ -291,7 +570,7 @@ def _sibling_wiring(ctx: CheckContext, m: Module) -> tuple[int, int]:
             continue
         total += 1
         importers = idx.importers_of(other.name)
-        if idx.config_mentions(other.name) or any(i in idx.modules and not idx.modules[i].is_test for i in importers):
+        if idx.config_mentions(other.name) or _application_imports(idx, importers):
             wired += 1
     return total, wired
 
@@ -342,13 +621,53 @@ def _reported_modules(ctx: CheckContext) -> set[str]:
     return {m.name for m in _new_library_modules(ctx) if _missed_hub(ctx, m) is not None or _unwired_kind(ctx, m)}
 
 
+def _unused_added_parameters(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    base = ctx.base_modules.get(m.path)
+    if base is None:
+        return
+    for sym in m.symbols.values():
+        old = base.symbols.get(sym.qualname)
+        if old is None or old.kind != sym.kind:
+            continue
+        added = [name for name in sym.unread_parameters if name not in old.parameter_lines]
+        if not added:
+            continue
+        if sym.kind == "method":
+            owner = sym.qualname.rsplit(".", 1)[0]
+            idx, cls = ctx.index, f"{m.name}.{owner}"
+            if any((info := idx.class_info(d)) and sym.name in info[1].methods for d in idx.descendants(cls)):
+                continue  # a subclass may read it
+            bases = idx.class_bases(cls)
+            if any(
+                parent is None
+                or (
+                    hasattr(getattr(builtins, parent.fq, None), sym.name)
+                    if parent.kind == "builtin"
+                    else ctx.index.class_has_member(parent.fq, sym.name) is not False
+                )
+                for parent in bases
+            ):
+                continue
+        for name in added:
+            yield finding(
+                "WC301",
+                Severity.INFO,
+                m,
+                sym.parameter_lines[name],
+                f"new parameter `{name}` is never read in `{sym.qualname}`",
+                f"Use `{name}` in `{sym.qualname}` or remove it from the signature at {location(sym)}.",
+                sym.qualname,
+            )
+
+
 def orphan_symbols(ctx: CheckContext) -> Iterator[Finding]:
-    """WC301: new top-level functions and classes that nothing uses."""
+    """WC301: unused new functions, classes and parameters."""
     cfg = ctx.config
     skip = _reported_modules(ctx)
     for m in ctx.changed_modules():
         if not ctx.is_library(m) or m.name in skip:
             continue
+        yield from _unused_added_parameters(ctx, m)
         for sym in ctx.new_symbols(m):
             if sym.kind not in ("function", "class") or sym.is_dunder or sym.name in _ENTRY_NAMES:
                 continue
@@ -379,7 +698,14 @@ def orphan_symbols(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
-_ENV_TEMPLATE_NAMES = (".env.example", ".env.sample", ".env.template")
+_ENV_TEMPLATE_NAMES = (
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+    "env.example",
+    ".env.local.example",
+)
 _ENV_DECL_RE = re.compile(r"^\s*(?:#\s*)?(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
 _SYSTEM_ENV_VARS = frozenset(
     {
@@ -731,7 +1057,7 @@ def _missing_env_example_vars(ctx: CheckContext) -> Iterator[Finding]:
     template_vars_cache: dict[str, set[str]] = {}
     base_vars: set[str] = set()
     for rel, base_src in ctx.changes.base_sources.items():
-        if rel.endswith(".py") and base_src:
+        if rel.endswith(PYTHON_SUFFIXES) and base_src:
             base_vars.update(name for _, name in _required_environ_reads(base_src))
 
     for m in ctx.changed_modules():
@@ -788,7 +1114,7 @@ def co_change_missed(ctx: CheckContext) -> Iterator[Finding]:
         partner = rule.consequent
         if partner in touched or not ctx.index.has_file(partner) or rule.antecedent in ctx.changes.new_files:
             continue
-        code = partner.endswith(".py")
+        code = partner.endswith(PYTHON_SUFFIXES)
         yield finding(
             "WC304",
             Severity.WARNING if code else Severity.INFO,
@@ -817,7 +1143,7 @@ def orphan_methods(ctx: CheckContext) -> Iterator[Finding]:
             owner = sym.qualname.split(".")[0]
             if owner in m.classes and any(b is None for b in idx.class_bases(f"{m.name}.{owner}")):
                 continue  # likely a framework hook such as `get` or `handle`
-            if idx.referencing_modules(sym.name):
+            if idx.referencing_modules(sym.name) or sym.name in idx.template_refs:
                 continue
             yield finding(
                 "WC305",

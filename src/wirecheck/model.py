@@ -41,7 +41,7 @@ class ParamSpec:
                 if kw in positional[:posonly]:
                     return f"`{kw}` is positional-only"
                 return f"has no parameter `{kw}`"
-        filled = set(positional[:nargs]) | set(kwnames)
+        filled = set(positional[:nargs]) | (set(kwnames) & keyword_ok)
         for name in positional[:required]:
             if name not in filled:
                 return f"missing required argument `{name}`"
@@ -49,7 +49,7 @@ class ParamSpec:
             if name not in kwnames:
                 return f"missing required keyword argument `{name}`"
         for kw in kwnames:
-            if kw in positional[:nargs]:
+            if kw in positional[posonly:nargs]:
                 return f"got multiple values for `{kw}`"
         return None
 
@@ -83,6 +83,7 @@ class Symbol:
     signature: str = ""
     arg_count: int = 0
     has_docstring: bool = False
+    says_empty: bool = False  # an empty body whose docstring or comment says that is on purpose
     annotated: bool = False
     body_hash: str = ""  # structural hash of the body, names normalised
     body_size: int = 0  # number of AST statements in the body
@@ -96,11 +97,19 @@ class Symbol:
     test_patched_calls: list[str] = field(default_factory=list)  # monkeypatched targets asserted directly
     test_unchecked: str = ""  # "no-assert" | "bare-compare" when a test checks nothing
     hidden_tests: list[int] = field(default_factory=list)  # lines of earlier tests that this one replaces
+    parametrize_missing: list[str] = field(default_factory=list)
     param_cases: int = 0  # cases written out in `parametrize` decorators (0 = none, or not known)
     property_value: str = ""  # definite literal or simple return annotation for a property getter
     # What a call gives: "coroutine", "async generator", "value" (certainly nothing to await) or "" (unknown).
     call_result: str = ""
+    returns_only_none: bool = False
+    # "value": every way through returns something. "none": no `return` gives anything. "": anything else.
+    return_kind: str = ""
+    returns_plain_value: bool = False  # undecorated, and every `return` gives a literal or nothing
     is_generator: bool = False  # the body yields and the name is not assigned again
+    parameter_lines: dict[str, int] = field(default_factory=dict)
+    unread_parameters: list[str] = field(default_factory=list)
+    type_checking: bool = False  # inside `if TYPE_CHECKING:`
 
     @property
     def is_dunder(self) -> bool:
@@ -128,6 +137,7 @@ class ClassInfo:
     kw_only: list[str] = field(default_factory=list)  # fields that are keyword-only in `__init__`
     kw_only_unknown: bool = False  # some field may be keyword-only in a way we cannot tell
     attr_types: dict[str, str] = field(default_factory=dict)  # attribute -> dotted type as written
+    property_types: dict[str, str] = field(default_factory=dict)  # @property/@cached_property -> return type as written
     dynamic: bool = False  # __getattr__, setattr(self, ...), metaclass, unknown decorator...
     dataclass_like: bool = False
     read_only: set[str] = field(default_factory=set)  # `@property` members with no setter
@@ -149,6 +159,8 @@ class CallSite:
     # else for a coroutine), or "" when it may still be awaited: passed on, returned, stored, ...
     result_use: str = ""
     with_statement: str = ""  # "with" | "async with" when the call is what the statement enters
+    sequence_use: str = ""  # "len()" | "[...]" when the result goes straight into one; a generator fails there
+    none_result_uses: list[tuple[str, int]] = field(default_factory=list)
 
     @property
     def checkable(self) -> bool:
@@ -174,7 +186,8 @@ class MemberAccess:
     attr: str
     line: int
     call: CallSite | None = None
-    value_use: tuple[str, int, int] | None = None  # (operation/result, first/last line of consuming expression)
+    value_use: tuple[str, int, int] | None = None  # ("operation", "result" or the test, e.g. "if"; first/last line)
+    via_property: str = ""  # "Class.prop" when receiver type came from a property getter
 
 
 @dataclass
@@ -199,6 +212,7 @@ class ImportRef:
     type_checking: bool = False  # inside `if TYPE_CHECKING:`
     in_function: bool = False  # a lazy import inside a function body
     version_checked: bool = False  # only reached after the code looked at the Python version
+    env_checked: bool = False  # guarded by Python version, sys.platform, or os.name (not find_spec)
     in_main: bool = False  # inside if __name__ == '__main__'
 
 
@@ -224,7 +238,7 @@ class PatchTarget:
 
 @dataclass
 class AttrRef:
-    base: str  # local name the attribute is read from
+    base: str  # what the attribute is read from: a local name, or `app.store` when `app` is imported
     attr: str
     line: int
 
@@ -281,10 +295,12 @@ class Module:
     is_package: bool = False  # __init__.py
     is_test: bool = False
     is_entry: bool = False  # has `if __name__ == "__main__"`
+    sets_down_revision: bool = False  # a module-level assignment to Alembic's down_revision
     parse_error: str | None = None
     parse_error_line: int = 0
     importable: bool = True  # False for files whose path is not a module name (scripts/build-docs.py)
     symbols: dict[str, Symbol] = field(default_factory=dict)  # qualname -> Symbol
+    module_lambdas: dict[str, ParamSpec | None] = field(default_factory=dict)  # None when rebound
     imports: list[ImportRef] = field(default_factory=list)
     attr_refs: list[AttrRef] = field(default_factory=list)
     name_loads: list[NameUse] = field(default_factory=list)
@@ -297,6 +313,7 @@ class Module:
     # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
     referenced_names: set[str] = field(default_factory=set)
     string_refs: set[str] = field(default_factory=set)  # identifiers mentioned inside string constants
+    path_refs: list[NameUse] = field(default_factory=list)  # file-like string literals, excluding docstrings
     dunder_all: list[str] | None = None
     dunder_all_lines: dict[str, int] = field(default_factory=dict)  # name in `__all__` -> its line
     dunder_all_partial: bool = False  # `__all__` also uses `other.__all__`, `__all__.remove(name)` or the like
@@ -317,6 +334,9 @@ class Module:
     name_calls: list[NameCall] = field(default_factory=list)
     member_accesses: list[MemberAccess] = field(default_factory=list)
     member_stores: list[MemberAccess] = field(default_factory=list)  # `receiver.attr = ...`, `+=` included
+    subscript_uses: list[MemberAccess] = field(default_factory=list)  # `x[k]` -> attr is the needed `__getitem__`
+    iter_uses: list[MemberAccess] = field(default_factory=list)  # `for x in y` -> attr is the needed `__iter__`
+    len_uses: list[MemberAccess] = field(default_factory=list)  # `len(x)` -> attr is the needed `__len__`
     markers: list[Marker] = field(default_factory=list)
     foreign_attr_stores: set[str] = field(default_factory=set)  # `obj.x = ...` where obj is not self/cls
     nameerror_guarded: set[tuple[str, int]] = field(
