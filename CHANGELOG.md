@@ -54,6 +54,8 @@
   cases (#407).
 
 **Catches more**
+- WC403 reports a masked test step written `pytest; exit 0` or
+  `pytest || echo "some tests failed"` (#648).
 - WC303 warns about a FastAPI or Starlette route that is never reached, because one above it takes its requests, such as
   `/users/me` below `/users/{id}` (#619).
 - WC304 also reads `.env.dist`, `env.example` and `.env.local.example` as env templates (#623).
