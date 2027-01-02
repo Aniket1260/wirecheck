@@ -26,6 +26,8 @@
   annotated as `list[Cart]`, `set[Cart]`, `tuple[Cart, ...]`, `Iterable[Cart]` or `Sequence[Cart]` (#240).
 - WC202 reports an old `with` or `async with` on a function or method that lost `@contextmanager` or
   `@asynccontextmanager` and still yields (#327).
+- WC202 reports an old caller that uses the result of a function which no longer returns a value, such as
+  `len(load())` or `load().name` (#431).
 - WC202 reports an old `len(load())` or `load()[0]` on a function or method that became a generator (#326).
 - WC201 and WC202 count the arguments written as `*[...]`, `*(...)` or `**{...}`, so `save(**{"bad": 2})` is checked
   like `save(bad=2)` (#253).
