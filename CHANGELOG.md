@@ -3,6 +3,7 @@
 ## Unreleased
 
 **New**
+- SARIF output sets `helpUri` for every rule that has a page in `docs/rules/` (WC100–WC507) (#659).
 - WC201 reports a method that is used without calling it, as an `if` or `while` condition or compared with a number or
   text, such as `if cart.total:` (#257).
 - WC401 stays silent when the docstring or a comment says a body is empty on purpose, unless it also has a TODO
