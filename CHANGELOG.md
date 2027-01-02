@@ -22,6 +22,8 @@
   still writes the `--format` report to that file.
 - WC202 reports old calls that do not await a function that became async, and calls that still await one that no longer
   is (#236).
+- WC105 and the other receiver checks know the type of the loop variable in `for cart in carts` when `carts` is
+  annotated as `list[Cart]`, `set[Cart]`, `tuple[Cart, ...]`, `Iterable[Cart]` or `Sequence[Cart]` (#240).
 - WC202 reports an old `with` or `async with` on a function or method that lost `@contextmanager` or
   `@asynccontextmanager` and still yields (#327).
 - WC202 reports an old `len(load())` or `load()[0]` on a function or method that became a generator (#326).
