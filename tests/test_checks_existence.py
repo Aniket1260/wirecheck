@@ -714,6 +714,37 @@ def test_wc101_every_way_to_call_mock_patch(repo, body):
 @pytest.mark.parametrize(
     "body",
     [
+        'def test_a(monkeypatch):\n    monkeypatch.setattr("app.store.svae", fake)\n',
+        'def test_a(monkeypatch):\n    monkeypatch.setattr("app.store.svae", fake, raising=True)\n',
+        'def test_a(monkeypatch):\n    monkeypatch.setattr(target="app.store.svae", value=fake)\n',
+        'def test_a(monkeypatch):\n    monkeypatch.setattr(\n        "app.store.svae", fake\n    )\n',
+    ],
+)
+def test_wc101_monkeypatch_setattr_string_target_that_does_not_exist(repo, body):
+    (f,) = patch_findings(repo, body)
+    assert "`svae` is not defined in `app.store`" in f.message
+    assert "`save`" in f.hint
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Near misses that stay silent: the name exists, or missing is allowed.
+        'def test_a(monkeypatch):\n    monkeypatch.setattr("app.store.save", fake)\n',
+        'def test_a(monkeypatch):\n    monkeypatch.setattr("app.store.svae", fake, raising=False)\n',
+        'def test_a(monkeypatch):\n    monkeypatch.setattr("app.store.svae", fake, raising=flag)\n',
+        "def test_a(monkeypatch):\n    monkeypatch.setattr(name, fake)\n",
+        'def test_a(monkeypatch):\n    monkeypatch.setattr(f"app.store.{name}", fake)\n',
+        'def test_a(monkeypatch):\n    monkeypatch.setattr("svae", fake)\n',
+    ],
+)
+def test_wc101_silent_for_monkeypatch_setattr_string_target_that_may_miss(repo, body):
+    assert not patch_findings(repo, body)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
         'with patch("app.store.svae", create=True): ...',
         'with patch("app.store.svae", 1, None, True): ...',
         'with patch("app.store.svae", create=flag): ...',

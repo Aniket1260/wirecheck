@@ -2543,6 +2543,11 @@ def patch_target(node: ast.Call, callee: str) -> PatchTarget | None:
         if create is not None and not (isinstance(create, ast.Constant) and not create.value):
             return None  # create=True or unknown
     target = given.get("target")
+    if setattr_call and isinstance(target, ast.Constant) and isinstance(target.value, str):
+        # `monkeypatch.setattr("app.store.svae", fake)`: the whole dotted name is one string,
+        # like `mock.patch("app.store.svae")`. `raising=False` was handled above.
+        dotted_target = _monkeypatch_target(node)
+        return PatchTarget(dotted_target, target.lineno, is_setattr=True) if dotted_target else None
     if setattr_call or object_call:
         receiver = dotted(target)
         attr = given.get("name" if setattr_call else "attribute")
