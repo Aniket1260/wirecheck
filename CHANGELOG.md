@@ -32,6 +32,7 @@
 - WC403 warns when a new test has the name of another test in the same module or class, so only one of them runs (#107).
 - WC403 reports the tests of a class that `__test__ = False`, or a skip that `setUp`, `setup_method` or `setup_class`
   always reaches, switches off (#88).
+- `wirecheck explain` takes several rules at once and prints the address of each rule's page (#660).
 
 **Fewer false alarms**
 - WC401 leaves an empty method alone when its class name says it is empty on purpose, such as `NullLogger` or
