@@ -15,6 +15,7 @@
   (#233).
 - WC105 checks the name after `super()` when the class has exactly one base class, in the project (#247).
 - WC105 reports `cart["total"]` when a project class defines no `__getitem__` (#317).
+- WC105 reports `for item in cart` when a project class defines neither `__iter__` nor `__getitem__` (#317).
 - WC105 reports `len(cart)` when a project class defines no `__len__` (#317).
 - `check --output` can be given several times, each with its own format such as `--output sarif=out.sarif
   --output markdown=summary.md`, and `FORMAT=-` writes that report to standard output. One check now feeds every

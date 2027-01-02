@@ -770,7 +770,7 @@ class ProjectIndex:
         if info.dynamic or "__new__" in info.methods:
             return None
         if name in info.own_members() or (
-            name.startswith("__") and name.endswith("__") and name not in ("__getitem__", "__len__")
+            name.startswith("__") and name.endswith("__") and name not in ("__getitem__", "__len__", "__iter__")
         ):
             return True
         unknown = False
@@ -1077,6 +1077,7 @@ def _module_from_dict(d: dict) -> Module:
     d["member_accesses"] = _Deferred(d["member_accesses"], _member_access)
     d["member_stores"] = _Deferred(d["member_stores"], _member_access)
     d["subscript_uses"] = _Deferred(d["subscript_uses"], _member_access)
+    d["iter_uses"] = _Deferred(d["iter_uses"], _member_access)
     d["len_uses"] = _Deferred(d["len_uses"], _member_access)
     d["markers"] = [Marker(**mk) for mk in d["markers"]]
     d["nameerror_guarded"] = {tuple(x) for x in d["nameerror_guarded"]}  # JSON turns tuples into lists
