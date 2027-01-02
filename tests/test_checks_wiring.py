@@ -204,6 +204,19 @@ def test_wc302_new_module_never_imported(repo):
     assert not findings_for(repo.check(), "WC301")  # reported once, at module level
 
 
+def test_wc302_skips_locustfile_but_not_an_unused_neighbor(repo):
+    locustfile = "from locust import HttpUser\n\nclass WebsiteUser(HttpUser):\n    pass\n"
+    repo.write(
+        {
+            "locustfile.py": locustfile,
+            "load/locustfile.py": locustfile,
+            "unused.py": "def run(): pass\n",
+        }
+    )
+    (finding,) = findings_for(repo.check(), "WC302")
+    assert "`unused`" in finding.message
+
+
 def test_wc302_silent_for_a_pyw_script(repo):
     # A .pyw file is a Windows GUI script, not an importable module: it must be
     # checked like Python code but never flagged as an unwired module.
