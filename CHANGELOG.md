@@ -22,6 +22,8 @@
 - WC203 reports an entry point in `pyproject.toml` whose function the change removes or renames, such as
   `shop = "app.cli:main"` after `main` is deleted (#95).
 - WC403 warns when a new test has the name of another test in the same module or class, so only one of them runs (#107).
+- WC403 reports the tests of a class that `__test__ = False`, or a skip that `setUp`, `setup_method` or `setup_class`
+  always reaches, switches off (#88).
 
 **Fewer false alarms**
 - WC401 leaves an empty method alone when its class name says it is empty on purpose, such as `NullLogger` or
