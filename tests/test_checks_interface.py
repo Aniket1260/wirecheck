@@ -3675,3 +3675,23 @@ def test_wc201_uncalled_method_that_a_test_patches_is_silent(tmp_path, target):
     repo = Repo(tmp_path).write({"cart.py": _CART}).commit()
     repo.write({"tests/test_cart.py": test})
     assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    ("declaration", "reported"),
+    [("global save", True), ("nonlocal save", False), ("pass", False)],
+)
+def test_wc201_global_in_a_nested_function_means_the_project_function(repo, declaration, reported):
+    repo.write(
+        {
+            "app/cart.py": (
+                "def save(a, b=1): ...\n\n\n"
+                "def outer(save):\n"
+                "    def inner():\n"
+                f"        {declaration}\n"
+                "        return save(1, 2, 3)\n\n"
+                "    return inner\n"
+            )
+        }
+    )
+    assert bool(findings_for(repo.check(), "WC201")) is reported
